@@ -61,7 +61,13 @@ def _csv_rows(data: bytes) -> list[list[str]]:
     return [r for r in rows if r]
 
 
-_NUMTEXT = re.compile(r"^[\(\-]?[₹$€£]?\s?\d{1,3}(,\d{2,3})+(\.\d+)?\)?$|^\(\d+(\.\d+)?\)$|^[₹$€£]\s?\d+(\.\d+)?$")
+_NUMTEXT = re.compile(
+    r"^[\(\-]?[₹$€£]?\s?\d{1,3}(,\d{2,3})+(\.\d+)?\)?$|^\(\d+(\.\d+)?\)$|^[₹$€£]\s?\d+(\.\d+)?$"
+    r"|^-?\d{1,3}(\.\d{3})+,\d{1,2}$|^-?\d+,\d{1,2}$"   # decimal comma: 1.234,50 or 12,50
+)
+# Words people type where a number belongs. Counted separately from "numbers stored as text".
+_NOT_A_NUMBER = {"n/a", "na", "n.a.", "-", "--", "—", "null", "none", "nil", "tbd", "?", "#n/a", "nan"}
+_PLAIN_NUM = re.compile(r"^-?\d+(\.\d+)?$")
 _DATE_SHAPES = [
     ("yyyy-mm-dd", re.compile(r"^\d{4}-\d{1,2}-\d{1,2}$")),
     ("dd/mm/yyyy", re.compile(r"^\d{1,2}/\d{1,2}/\d{2,4}$")),
@@ -106,8 +112,17 @@ def problems(rows: list[list[str]]) -> dict:
             if len(counts) > 1:
                 mixed += len(dated) - max(counts.values())
 
+    # Placeholder words in a column that is otherwise numbers (needs at least 3 numbers and some placeholders).
+    placeholders = 0
+    for j in range(width):
+        col = [r[j].strip() for r in body if j < len(r) and r[j].strip()]
+        nums = sum(1 for c in col if _PLAIN_NUM.match(c) or _NUMTEXT.match(c))
+        words = sum(1 for c in col if c.lower() in _NOT_A_NUMBER)
+        if nums >= 3 and words and nums >= 2 * words:
+            placeholders += words
+
     for label, n in (("Blank cells", blanks), ("Duplicate rows", dups), ("Empty rows", empty_rows),
-                     ("Extra spaces", spaces), ("Numbers stored as text", numtext), ("Dates in mixed formats", mixed)):
+                     ("Extra spaces", spaces), ("Numbers stored as text", numtext), ("Placeholders like N/A in number columns", placeholders), ("Dates in mixed formats", mixed)):
         if n:
             items.append({"label": label, "count": n})
     return {"total": sum(i["count"] for i in items), "items": items}
