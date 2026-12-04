@@ -360,7 +360,11 @@ def _reader_a(pages) -> tuple[list[Row], dict]:
             text = _line_text(ln)
             dtext = _cell_text(by_col.get("date", []))
             top, bottom = min(w.top for w in ln), max(w.bottom for w in ln)
-            if dtext and looks_like_date(dtext):
+            # An "Opening Balance" / "Closing Balance" line is not a transaction, even when it carries a date:
+            # it has a balance but no debit, credit or amount.
+            no_amount = not any(by_col.get(k) for k in ("debit", "credit", "amount"))
+            is_edge_line = no_amount and "balance" in by_col and bool(_OPENING.search(text) or _CLOSING.search(text))
+            if dtext and looks_like_date(dtext) and not is_edge_line:
                 r = Row(len(rows), pno, top, bottom, min(w.x0 for w in ln), max(w.x1 for w in ln))
                 r.date_text = dtext
                 for role, ws in by_col.items():
@@ -515,6 +519,9 @@ def _reader_b(pdf) -> list[dict]:
                 elif nums:
                     break
             nums.reverse()
+            # Same rule as the main reader: an Opening/Closing Balance line with a lone balance is not a transaction.
+            if len(nums) == 1 and (_OPENING.search(line) or _CLOSING.search(line)):
+                continue
             out.append({"page": pno, "nums": nums})
     return out
 
