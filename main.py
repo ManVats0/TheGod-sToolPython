@@ -9998,7 +9998,16 @@ async def aws_write_table(body: dict):
             col_names = ", ".join([f'"{c.replace(chr(34), "")[:63]}"' for c in df.columns])
             placeholders = ", ".join([f"${i+1}" for i in range(len(df.columns))])
             insert_sql = f'INSERT INTO "{table}" ({col_names}) VALUES ({placeholders})'
-            rows = [tuple(None if pd.isna(v) else str(v) for v in row) for row in df.itertuples(index=False)]
+            def _typed(col, v):
+                if pd.isna(v):
+                    return None
+                if pd.api.types.is_integer_dtype(df[col]):
+                    return int(v)
+                if pd.api.types.is_float_dtype(df[col]):
+                    return float(v)
+                return str(v)
+            cols = list(df.columns)
+            rows = [tuple(_typed(c, v) for c, v in zip(cols, row)) for row in df.itertuples(index=False)]
             if rows:
                 await conn.executemany(insert_sql, rows)
             await conn.close()
