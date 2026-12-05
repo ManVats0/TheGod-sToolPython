@@ -2243,11 +2243,51 @@ async def _load_ai_share_for_request(request) -> None:
 
 
 def _value_shape(v) -> str:
-    s = str(v).strip()[:40]
-    s = _re.sub(r"[A-Z]", "A", s)
-    s = _re.sub(r"[a-z]", "a", s)
-    s = _re.sub(r"\d", "9", s)
-    return _re.sub(r"(.)\1{4,}", lambda m: m.group(1) * 4 + "+", s)
+    """Describe the form of a value without its content: letters become A or a, digits
+    become 9, plain punctuation stays. Letters from any alphabet (Hindi, Chinese,
+    accented Latin, ...) are masked too, and any other symbol shows as '?'."""
+    out = []
+    for ch in str(v).strip()[:40]:
+        if ch.isascii():
+            if "A" <= ch <= "Z":
+                out.append("A")
+            elif "a" <= ch <= "z":
+                out.append("a")
+            elif ch.isdigit():
+                out.append("9")
+            elif ch.isprintable():
+                out.append(ch)
+            else:
+                out.append(" ")
+        elif ch.isalpha():
+            out.append("A" if ch.isupper() else "a")
+        elif ch.isdigit():
+            out.append("9")
+        elif ch.isspace():
+            out.append(" ")
+        else:
+            out.append("?")
+    return _re.sub(r"(.)\1{4,}", lambda m: m.group(1) * 4 + "+", "".join(out))
+
+
+def _header_looks_like_data(columns) -> bool:
+    """True when the column names look like a row of data (a file with no header row):
+    an email, URL, phone-length number, decimal number or full date as a name."""
+    for c in columns:
+        t = str(c).strip()
+        if not t:
+            continue
+        if "@" in t or t.lower().startswith(("http://", "https://", "www.")):
+            return True
+        if sum(ch.isdigit() for ch in t) >= 7:
+            return True
+        try:
+            float(t.replace(",", ""))
+            if "." in t:
+                return True
+        except ValueError:
+            pass
+    return False
 
 
 _EMAIL_RE = _re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -2293,7 +2333,11 @@ def _privacy_profile(df) -> str:
     """Describe the table to the AI without any real cell values."""
     sample = df.head(2000)
     lines = [f"Table: {len(df)} rows, {len(df.columns)} columns."]
-    for col in list(df.columns)[:60]:
+    hide_names = _header_looks_like_data(df.columns)
+    if hide_names:
+        lines.append("The column names look like data (the file may have no header row), so they are hidden. "
+                     "Refer to columns by position, for example df.iloc[:, 0].")
+    for pos, col in enumerate(list(df.columns)[:60]):
         s = sample[col]
         nulls = int(s.isna().sum())
         parts = [f"type {s.dtype}", f"kind {_column_kind(s)}", f"{nulls} of {len(s)} blank"]
@@ -2307,7 +2351,8 @@ def _privacy_profile(df) -> str:
         if len(shapes):
             tot = max(1, int(s.notna().sum()))
             parts.append("value shapes " + ", ".join(f"'{k}' {round(100 * v / tot)}%" for k, v in shapes.items()))
-        lines.append(f"- {col!r}: " + "; ".join(parts))
+        label = f"column {pos} (df.iloc[:, {pos}])" if hide_names else repr(col)
+        lines.append(f"- {label}: " + "; ".join(parts))
     if len(df.columns) > 60:
         lines.append(f"(+{len(df.columns) - 60} more columns not shown)")
     return "\n".join(lines)
