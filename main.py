@@ -2522,6 +2522,56 @@ def _col_letter(n: int) -> str:
     return s
 
 
+def _sheet_values_to_df(values: list) -> tuple:
+    """Turns the raw rows of a Sheet into a DataFrame without losing anything silently.
+    - Cells beyond the header row's width become extra columns (named "Column D" etc.)
+      instead of being cut off. Extra columns with no data at all are ignored.
+    - Blank header cells are named after their column letter.
+    - Repeated header names get a number: "Name", "Name (2)".
+    Returns (df, notes) where notes lists what was changed, for display."""
+    notes = []
+    raw_headers = [str(h).strip() for h in (values[0] if values else [])]
+    body = values[1:]
+    width = len(raw_headers)
+    longest = max([len(r) for r in body] + [0])
+    if longest > width:
+        extra_has_data = [
+            any(len(r) > i and str(r[i]).strip() != "" for r in body)
+            for i in range(width, longest)
+        ]
+        while extra_has_data and not extra_has_data[-1]:
+            extra_has_data.pop()
+        new_width = width + len(extra_has_data)
+        if new_width > width:
+            notes.append(
+                f"{new_width - width} column(s) to the right of the header row hold data. "
+                f"They were kept and named by their column letter."
+            )
+        raw_headers += [""] * (new_width - width)
+        width = new_width
+    names, seen, renamed_blank, renamed_dup = [], {}, 0, 0
+    for i, h in enumerate(raw_headers):
+        if h == "":
+            h = f"Column {_col_letter(i + 1)}"
+            renamed_blank += 1
+        base = h
+        if base in seen:
+            seen[base] += 1
+            h = f"{base} ({seen[base]})"
+            while h in seen:
+                seen[base] += 1
+                h = f"{base} ({seen[base]})"
+            renamed_dup += 1
+        seen.setdefault(h, 1)
+        names.append(h)
+    if renamed_blank:
+        notes.append(f"{renamed_blank} blank column heading(s) were named after their column letter.")
+    if renamed_dup:
+        notes.append(f"{renamed_dup} repeated column heading(s) were numbered, for example \"Name (2)\".")
+    rows = [(list(r) + [""] * (width - len(r)))[:width] for r in body]
+    return pd.DataFrame(rows, columns=names), notes
+
+
 def _sheet_cell(v):
     if v is None:
         return ""
@@ -2622,13 +2672,38 @@ async def _sheets_fetch_df(cfg: dict, creds: dict) -> pd.DataFrame:
     values = result.get("values", [])
     if not values:
         raise RuntimeError("This Google Sheet tab is empty.")
-    headers = [str(h) for h in values[0]]
-    width = len(headers)
-    rows = [(list(r) + [""] * (width - len(r)))[:width] for r in values[1:]]
-    return pd.DataFrame(rows, columns=headers)
+    df, notes = _sheet_values_to_df(values)
+    for n in notes:
+        print(f"Google Sheets read note: {n}")
+    df.attrs["sheet_notes"] = notes
+    return df
 
 
-def _sheets_write_sync(service, sheet_id: str, tab: str, df: pd.DataFrame, mode: str) -> int:
+def _sheets_backup_tab(service, sheet_id: str, tab: str, tab_id: int, titles: list) -> None:
+    """Before the first overwrite of a tab that already has data, keep a copy of it
+    in the same spreadsheet (formulas and formatting included). Made once only, so
+    scheduled runs do not pile up copies and the copy stays the original. A failed
+    backup never blocks the write."""
+    backup_title = f"{tab} (before God's Tool)"[:100]
+    if backup_title in titles:
+        return
+    try:
+        has_data = service.spreadsheets().values().get(
+            spreadsheetId=sheet_id, range=f"{_a1_tab(tab)}!A1:B2").execute().get("values")
+        if not has_data:
+            return
+        copied = service.spreadsheets().sheets().copyTo(
+            spreadsheetId=sheet_id, sheetId=tab_id,
+            body={"destinationSpreadsheetId": sheet_id}).execute()
+        service.spreadsheets().batchUpdate(spreadsheetId=sheet_id, body={"requests": [{
+            "updateSheetProperties": {
+                "properties": {"sheetId": copied["sheetId"], "title": backup_title},
+                "fields": "title"}}]}).execute()
+    except Exception as e:
+        print(f"Google Sheets backup skipped: {e}")
+
+
+def _sheets_write_sync(service, sheet_id: str, tab: str, df: pd.DataFrame, mode: str, backup: bool = True) -> int:
     """Order matters so a failure never empties the sheet: (1) grow the grid
     if needed, (2) overwrite from A1, (3) clear only leftover rows/columns."""
     a1 = _a1_tab(tab)
@@ -2643,15 +2718,15 @@ def _sheets_write_sync(service, sheet_id: str, tab: str, df: pd.DataFrame, mode:
     grid_rows = int(props.get("gridProperties", {}).get("rowCount", 1000))
     grid_cols = int(props.get("gridProperties", {}).get("columnCount", 26))
 
+    if mode != "append" and backup:
+        _sheets_backup_tab(service, sheet_id, tab, props["sheetId"],
+                           [s["properties"].get("title", "") for s in meta.get("sheets", [])])
+
     if mode == "append":
         existing = service.spreadsheets().values().get(
             spreadsheetId=sheet_id, range=a1).execute().get("values", [])
         if existing:
-            old_headers = [str(h) for h in existing[0]]
-            width = len(old_headers)
-            old_df = pd.DataFrame(
-                [(list(r) + [""] * (width - len(r)))[:width] for r in existing[1:]],
-                columns=old_headers)
+            old_df, _ = _sheet_values_to_df(existing)
             new_df = df.rename(columns=str)
             all_cols = list(dict.fromkeys(list(old_df.columns) + list(new_df.columns)))
             df = pd.concat([old_df.reindex(columns=all_cols),
@@ -6701,13 +6776,8 @@ async def sheet_to_csv(request: Request, body: dict):
         if not values:
             return {"error": "Sheet is empty"}
 
-        headers = values[0]
-        rows = []
-        for row in values[1:]:
-            padded = row + [""] * (len(headers) - len(row))
-            rows.append(padded)
-
-        df = pd.DataFrame(rows, columns=headers)
+        df, sheet_notes = _sheet_values_to_df(values)
+        headers = list(df.columns)
         filename = f"sheet_source_{uuid.uuid4().hex[:8]}.csv"
         filepath = os.path.join(UPLOAD_DIR, filename)
         df.to_csv(filepath, index=False)
@@ -6716,6 +6786,7 @@ async def sheet_to_csv(request: Request, body: dict):
             "filename": filename,
             "rows": len(df),
             "cols": len(df.columns),
+            "notes": sheet_notes,
             "download_url": f"/api/download/{filename}",
         }
     except Exception as e:
@@ -6835,13 +6906,8 @@ async def import_sheet_as_source(request: Request, sheet_id: str, tab: str = "Sh
         if not values:
             return {"error": "Sheet is empty"}
 
-        headers = values[0]
-        rows = []
-        for row in values[1:]:
-            padded = row + [""] * (len(headers) - len(row))
-            rows.append(padded)
-
-        df = pd.DataFrame(rows, columns=headers)
+        df, sheet_notes = _sheet_values_to_df(values)
+        headers = list(df.columns)
         safe_name = sheet_name.replace(" ", "_").replace("/", "_")
         filename = f"gsheet_{safe_name}_{uuid.uuid4().hex[:6]}.csv"
         filepath = os.path.join(UPLOAD_DIR, filename)
@@ -6853,6 +6919,7 @@ async def import_sheet_as_source(request: Request, sheet_id: str, tab: str = "Sh
             "rows":       len(df),
             "cols":       len(df.columns),
             "headers":    headers,
+            "notes":      sheet_notes,
             "download_url": f"/api/download/{filename}",
         }
     except Exception as e:
@@ -7841,8 +7908,19 @@ async def mysql_write_table(body: dict):
             timeout=12,
         )
         async with conn.cursor() as cur:
+            keep_table = False
             if mode == "replace":
-                await cur.execute(f"DROP TABLE IF EXISTS `{dest_table}`")
+                # Same columns as the existing table: keep the table (types, keys,
+                # indexes) and swap the rows inside one transaction. Otherwise the
+                # table is rebuilt from the cleaned data.
+                new_names = [str(c).replace('`', '').replace("'", "")[:64] for c in df.columns]
+                await cur.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = DATABASE() AND table_name = %s", (dest_table,))
+                existing_names = [r[0] for r in await cur.fetchall()]
+                keep_table = bool(existing_names) and set(existing_names) == set(new_names)
+                if not keep_table:
+                    await cur.execute(f"DROP TABLE IF EXISTS `{dest_table}`")
 
             col_defs = []
             for col in df.columns:
@@ -7860,11 +7938,14 @@ async def mysql_write_table(body: dict):
             )
             await cur.execute(create_sql)
 
-            if mode == "replace":
+            if mode == "replace" and keep_table:
+                await cur.execute(f"DELETE FROM `{dest_table}`")
+            elif mode == "replace":
                 await cur.execute(f"TRUNCATE TABLE `{dest_table}`")
 
             placeholders = ", ".join(["%s"] * len(df.columns))
-            insert_sql = f"INSERT INTO `{dest_table}` VALUES ({placeholders})"
+            col_list = ", ".join(f"`{str(c).replace(chr(96), '').replace(chr(39), '')[:64]}`" for c in df.columns)
+            insert_sql = f"INSERT INTO `{dest_table}` ({col_list}) VALUES ({placeholders})"
             rows_to_insert = [
                 tuple(None if pd.isna(v) else str(v) for v in row)
                 for row in df.itertuples(index=False)
@@ -7878,6 +7959,11 @@ async def mysql_write_table(body: dict):
     except asyncio.TimeoutError:
         return {"success": False, "error": f"Connection timed out reaching {host}:{port}"}
     except Exception as e:
+        try:
+            await conn.rollback()
+            conn.close()
+        except Exception:
+            pass
         return {"success": False, "error": str(e)}
 @app.post("/api/postgres/health")
 async def postgres_health(body: dict):
@@ -8112,40 +8198,56 @@ async def postgres_write_table(body: dict):
             timeout=12,
         )
 
-        # Build column definitions
+        def _pg_name(c):
+            return str(c).replace('"', '').replace("'", "")[:63]
+        names = [_pg_name(c) for c in df.columns]
         col_defs = []
-        for col in df.columns:
-            safe_col = col.replace('"', '').replace("'", "")[:63]
+        for col, nm in zip(df.columns, names):
             if pd.api.types.is_integer_dtype(df[col]):
-                col_defs.append(f'"{safe_col}" BIGINT')
+                col_defs.append(f'"{nm}" BIGINT')
             elif pd.api.types.is_float_dtype(df[col]):
-                col_defs.append(f'"{safe_col}" DOUBLE PRECISION')
+                col_defs.append(f'"{nm}" DOUBLE PRECISION')
             else:
-                col_defs.append(f'"{safe_col}" TEXT')
+                col_defs.append(f'"{nm}" TEXT')
 
-        if mode == "replace":
-            await conn.execute(f'DROP TABLE IF EXISTS "{table}"')
+        # Everything below runs in one transaction: if anything fails, the existing
+        # table is left exactly as it was (nothing is dropped or emptied).
+        async with conn.transaction():
+            existing = await conn.fetch(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = current_schema() AND table_name = $1 ORDER BY ordinal_position", table)
+            existing_names = [r["column_name"] for r in existing]
+            if mode == "replace":
+                if existing_names and set(existing_names) == set(names):
+                    # Same columns: keep the table (types, keys, indexes) and swap the rows.
+                    await conn.execute(f'DELETE FROM "{table}"')
+                else:
+                    await conn.execute(f'DROP TABLE IF EXISTS "{table}"')
+            await conn.execute(f'CREATE TABLE IF NOT EXISTS "{table}" ({", ".join(col_defs)})')
 
-        create_sql = (
-            f'CREATE TABLE IF NOT EXISTS "{table}" '
-            f'({", ".join(col_defs)})'
-        )
-        await conn.execute(create_sql)
-
-        if mode == "replace":
-            await conn.execute(f'TRUNCATE TABLE "{table}"')
-
-        # Build insert
-        col_names = ", ".join([f'"{c.replace(chr(34), "").replace(chr(39), "")[:63]}"' for c in df.columns])
-        placeholders = ", ".join([f"${i+1}" for i in range(len(df.columns))])
-        insert_sql = f'INSERT INTO "{table}" ({col_names}) VALUES ({placeholders})'
-
-        rows_to_insert = []
-        for row in df.itertuples(index=False):
-            rows_to_insert.append(tuple(None if pd.isna(v) else str(v) for v in row))
-
-        if rows_to_insert:
-            await conn.executemany(insert_sql, rows_to_insert)
+            types = {r["column_name"]: r["data_type"] for r in await conn.fetch(
+                "SELECT column_name, data_type FROM information_schema.columns "
+                "WHERE table_schema = current_schema() AND table_name = $1", table)}
+            int_types = {"bigint", "integer", "smallint"}
+            arrays = []
+            for col, nm in zip(df.columns, names):
+                vals = []
+                for v in df[col]:
+                    if v is None or (not isinstance(v, str) and pd.isna(v)):
+                        vals.append(None)
+                    elif types.get(nm) in int_types and isinstance(v, (float, np.floating)) and float(v).is_integer():
+                        vals.append(str(int(v)))
+                    else:
+                        vals.append(str(v))
+                arrays.append(vals)
+            if df.shape[0] and names:
+                casts = ", ".join(f'u{i}::{types.get(nm, "text")}' for i, nm in enumerate(names))
+                params = ", ".join(f"${i + 1}::text[]" for i in range(len(names)))
+                unn = ", ".join(f"u{i}" for i in range(len(names)))
+                col_list = ", ".join(f'"{nm}"' for nm in names)
+                await conn.execute(
+                    f'INSERT INTO "{table}" ({col_list}) SELECT {casts} FROM unnest({params}) AS t({unn})',
+                    *arrays)
 
         await conn.close()
         print(f"✅ PostgreSQL write-back: {table} — {len(df)} rows ({mode})")
@@ -10157,27 +10259,17 @@ async def update_gsheet(request: Request, body: dict):
         service = build("sheets", "v4", credentials=creds)
         df = pd.read_csv(io.StringIO(csv_data))
 
-        # ── Convert all values to strings to avoid Sheets API type errors ─
-        str_df = df.fillna("").astype(str)
-        values = [str_df.columns.tolist()] + str_df.values.tolist()
-
-        # ── Use batchUpdate (single API call) instead of clear+update ─────
-        # This halves the quota usage per write
-# Get the first tab name dynamically so it works on any sheet
-        first_tab = "Sheet1"
-
-        # First clear the sheet, then write fresh data
-        service.spreadsheets().values().clear(
-            spreadsheetId=sheet_id,
-            range=f"{first_tab}!A1:ZZ1000000",
-        ).execute()
-
-        service.spreadsheets().values().update(
-            spreadsheetId=sheet_id,
-            range=f"{first_tab}!A1",
-            valueInputOption="RAW",
-            body={"values": values},
-        ).execute()
+        # Write with the same safe routine as scheduled runs: numbers stay numbers,
+        # the old data is replaced only after the new data is in, and the first
+        # overwrite keeps a copy of the tab. Uses the tab named in the request,
+        # or the first tab of the spreadsheet.
+        tab = body.get("tab") or ""
+        meta = service.spreadsheets().get(
+            spreadsheetId=sheet_id, fields="sheets.properties.title").execute()
+        titles = [t["properties"]["title"] for t in meta.get("sheets", [])]
+        if tab not in titles:
+            tab = titles[0] if titles else "Sheet1"
+        await asyncio.to_thread(_sheets_write_sync, service, sheet_id, tab, df, "replace")
 
         print(f"✓ GSheets updated: {sheet_name} ({sheet_id}) — {len(df)} rows written")
         return {"success": True, "rows_written": len(df), "sheet_id": sheet_id}
