@@ -7179,9 +7179,21 @@ async def mongo_write_collection(body: dict):
         coll = db[collection]
 
         if mode == "replace":
+            # Load into a temporary collection first. The old collection is dropped
+            # only after every document is in, so a failed insert leaves it alone.
+            tmp_name = f"{collection[:60]}__new_{_secrets.token_hex(4)}"
+            try:
+                await db[tmp_name].insert_many(docs)
+            except Exception:
+                try:
+                    await db[tmp_name].drop()
+                except Exception:
+                    pass
+                raise
             await coll.drop()
-
-        await coll.insert_many(docs)
+            await db[tmp_name].rename(collection)
+        else:
+            await coll.insert_many(docs)
         client.close()
         print(f"✅ MongoDB write-collection: {database}.{collection} — {len(docs)} docs ({mode})")
         return {"success": True, "rows_written": len(docs), "collection": collection}
@@ -9807,7 +9819,12 @@ async def aws_fetch_table(body: dict):
                 aws_secret_access_key=secret_key)
             response = s3.get_object(Bucket=bucket, Key=table)
             csv_bytes = response["Body"].read()
-            df = pd.read_csv(_io.BytesIO(csv_bytes), nrows=50000)
+            df = pd.read_csv(_io.BytesIO(csv_bytes), nrows=50001)
+            if len(df) > 50000:
+                df = df.head(50000)
+                aws_truncated = True
+            else:
+                aws_truncated = False
         except Exception as e:
             return {"error": str(e)}
 
@@ -9911,6 +9928,10 @@ async def aws_fetch_table(body: dict):
     if service in ("rds-mysql", "rds-postgres", "redshift"):
         result["total_rows_in_source"] = aws_total_rows
         result["truncated"] = aws_truncated
+    if service == "s3":
+        result["truncated"] = aws_truncated
+        if aws_truncated:
+            result["warning"] = "Only the first 50,000 rows of this file were loaded."
     return result
 
 
@@ -9937,47 +9958,15 @@ async def aws_write_table(body: dict):
         return rl
 
     if service == "rds-mysql":
-        host     = body.get("host", "").strip()
-        port     = int(body.get("port", 3306))
-        user     = body.get("user", "").strip()
-        password = body.get("password", "")
-        database = body.get("database", "").strip()
-        use_ssl  = body.get("ssl", True)
-        ssl_ctx  = ssl_lib.create_default_context() if use_ssl else None
-        try:
-            import aiomysql
-            conn = await asyncio.wait_for(
-                aiomysql.connect(host=host, port=port, user=user,
-                    password=password, db=database, ssl=ssl_ctx, connect_timeout=10),
-                timeout=12,
-            )
-            async with conn.cursor() as cur:
-                if mode == "replace":
-                    await cur.execute(f"DROP TABLE IF EXISTS `{table}`")
-                col_defs = []
-                for col in df.columns:
-                    safe = col.replace('`', '')[:64]
-                    if pd.api.types.is_integer_dtype(df[col]):
-                        col_defs.append(f"`{safe}` BIGINT")
-                    elif pd.api.types.is_float_dtype(df[col]):
-                        col_defs.append(f"`{safe}` DOUBLE")
-                    else:
-                        col_defs.append(f"`{safe}` TEXT")
-                await cur.execute(f"CREATE TABLE IF NOT EXISTS `{table}` ({', '.join(col_defs)})")
-                if mode == "replace":
-                    await cur.execute(f"TRUNCATE TABLE `{table}`")
-                placeholders = ", ".join(["%s"] * len(df.columns))
-                insert_sql = f"INSERT INTO `{table}` VALUES ({placeholders})"
-                rows = [tuple(None if pd.isna(v) else str(v) for v in row) for row in df.itertuples(index=False)]
-                if rows:
-                    await cur.executemany(insert_sql, rows)
-                await conn.commit()
-            conn.close()
-            return {"success": True, "rows_written": len(df), "table": table}
-        except Exception as e:
-            return {"success": False, "error": str(e)}
+        # Same safe writer as the plain MySQL destination.
+        return await mysql_write_table({**body, "csvData": csv_data, "mode": mode,
+                                        "table": table, "ssl": body.get("ssl", True)})
 
     elif service in ("rds-postgres", "redshift"):
+        if service == "rds-postgres":
+            # Same safe writer as the plain PostgreSQL destination.
+            return await postgres_write_table({**body, "csvData": csv_data, "mode": mode,
+                                               "table": table, "ssl": body.get("ssl", True)})
         host     = body.get("host", "").strip()
         port     = int(body.get("port", 5432 if service == "rds-postgres" else 5439))
         user     = body.get("user", "").strip()
@@ -10050,25 +10039,47 @@ async def aws_write_table(body: dict):
                 aws_access_key_id=access_key_id,
                 aws_secret_access_key=secret_key)
             dyn_table = dynamo.Table(table)
-            if mode == "replace":
-                # Scan and delete all items (best-effort for small tables)
-                scan = dyn_table.scan(ProjectionExpression=",".join(
-                    [attr["AttributeName"] for attr in dyn_table.key_schema]
-                ))
-                with dyn_table.batch_writer() as batch:
-                    for item in scan.get("Items", []):
-                        batch.delete_item(Key=item)
-            with dyn_table.batch_writer() as batch:
-                for _, row in df.iterrows():
-                    item = {}
-                    for col, val in row.items():
-                        if pd.isna(val):
-                            continue
-                        if isinstance(val, float):
-                            item[col] = Decimal(str(val))
-                        else:
-                            item[col] = str(val)
+            key_names = [k["AttributeName"] for k in dyn_table.key_schema]
+            attr_types = {d["AttributeName"]: d["AttributeType"] for d in dyn_table.attribute_definitions}
+
+            def _dyn_value(col, val):
+                # Key columns follow the type the table declares (S or N); other
+                # columns keep numbers as numbers.
+                if attr_types.get(col) == "S":
+                    return str(val)
+                if attr_types.get(col) == "N" or isinstance(val, (int, float, np.integer, np.floating)):
+                    return Decimal(str(val))
+                return str(val)
+
+            items_out = []
+            for _, row in df.iterrows():
+                item = {}
+                for col, val in row.items():
+                    if pd.isna(val):
+                        continue
+                    item[col] = _dyn_value(col, val)
+                items_out.append(item)
+
+            # Write the new items first (same key overwrites), then remove items
+            # whose key is not in the new data. A failure part-way leaves old and
+            # new items together, never an emptied table. The old code only scanned
+            # one 1 MB page, so larger tables kept stale items.
+            with dyn_table.batch_writer(overwrite_by_pkeys=key_names) as batch:
+                for item in items_out:
                     batch.put_item(Item=item)
+            if mode == "replace":
+                keep = {tuple(str(it.get(k)) for k in key_names) for it in items_out}
+                names = {f"#k{n}": k for n, k in enumerate(key_names)}
+                scan_kwargs = {"ProjectionExpression": ",".join(names), "ExpressionAttributeNames": names}
+                with dyn_table.batch_writer() as batch:
+                    while True:
+                        page = dyn_table.scan(**scan_kwargs)
+                        for old in page.get("Items", []):
+                            if tuple(str(old.get(k)) for k in key_names) not in keep:
+                                batch.delete_item(Key={k: old[k] for k in key_names})
+                        if "LastEvaluatedKey" not in page:
+                            break
+                        scan_kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
             return {"success": True, "rows_written": len(df), "table": table}
         except Exception as e:
             return {"success": False, "error": str(e)}
