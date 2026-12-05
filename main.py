@@ -2522,6 +2522,25 @@ def _col_letter(n: int) -> str:
     return s
 
 
+def _is_iso_date_column(series) -> bool:
+    """True when every non-blank value is a real calendar date written YYYY-MM-DD
+    (and there is at least one). Used so a table the tool creates gets a DATE column."""
+    if not (series.dtype == object or pd.api.types.is_string_dtype(series)):
+        return False
+    vals = [v for v in series if isinstance(v, str) and v.strip() != ""]
+    if not vals or any(not isinstance(v, str) for v in series if not pd.isna(v)):
+        return False
+    try:
+        import datetime as _dt
+        for v in vals:
+            if len(v) != 10 or v[4] != "-" or v[7] != "-":
+                return False
+            _dt.date.fromisoformat(v)
+        return True
+    except ValueError:
+        return False
+
+
 def _sheet_values_to_df(values: list) -> tuple:
     """Turns the raw rows of a Sheet into a DataFrame without losing anything silently.
     - Cells beyond the header row's width become extra columns (named "Column D" etc.)
@@ -7900,6 +7919,7 @@ async def mysql_write_table(body: dict):
 
     ssl_ctx = ssl_lib.create_default_context() if use_ssl else None
     dest_table = table
+    work_table, swap_old = dest_table, False
 
     try:
         conn = await asyncio.wait_for(
@@ -7909,6 +7929,8 @@ async def mysql_write_table(body: dict):
         )
         async with conn.cursor() as cur:
             keep_table = False
+            work_table = dest_table
+            swap_old = False
             if mode == "replace":
                 # Same columns as the existing table: keep the table (types, keys,
                 # indexes) and swap the rows inside one transaction. Otherwise the
@@ -7919,8 +7941,12 @@ async def mysql_write_table(body: dict):
                     "WHERE table_schema = DATABASE() AND table_name = %s", (dest_table,))
                 existing_names = [r[0] for r in await cur.fetchall()]
                 keep_table = bool(existing_names) and set(existing_names) == set(new_names)
-                if not keep_table:
-                    await cur.execute(f"DROP TABLE IF EXISTS `{dest_table}`")
+                if existing_names and not keep_table:
+                    # Columns changed: build the new table under a temporary name and
+                    # swap it in only after every row is in, so a failure leaves the
+                    # old table alone.
+                    work_table = f"{dest_table[:40]}__new_{uuid.uuid4().hex[:8]}"
+                    swap_old = True
 
             col_defs = []
             for col in df.columns:
@@ -7929,11 +7955,13 @@ async def mysql_write_table(body: dict):
                     col_defs.append(f"`{safe_col}` BIGINT")
                 elif pd.api.types.is_float_dtype(df[col]):
                     col_defs.append(f"`{safe_col}` DOUBLE")
+                elif _is_iso_date_column(df[col]):
+                    col_defs.append(f"`{safe_col}` DATE")
                 else:
                     col_defs.append(f"`{safe_col}` TEXT")
 
             create_sql = (
-                f"CREATE TABLE IF NOT EXISTS `{dest_table}` "
+                f"CREATE TABLE IF NOT EXISTS `{work_table}` "
                 f"({', '.join(col_defs)})"
             )
             await cur.execute(create_sql)
@@ -7941,11 +7969,11 @@ async def mysql_write_table(body: dict):
             if mode == "replace" and keep_table:
                 await cur.execute(f"DELETE FROM `{dest_table}`")
             elif mode == "replace":
-                await cur.execute(f"TRUNCATE TABLE `{dest_table}`")
+                await cur.execute(f"TRUNCATE TABLE `{work_table}`")
 
             placeholders = ", ".join(["%s"] * len(df.columns))
             col_list = ", ".join(f"`{str(c).replace(chr(96), '').replace(chr(39), '')[:64]}`" for c in df.columns)
-            insert_sql = f"INSERT INTO `{dest_table}` ({col_list}) VALUES ({placeholders})"
+            insert_sql = f"INSERT INTO `{work_table}` ({col_list}) VALUES ({placeholders})"
             rows_to_insert = [
                 tuple(None if pd.isna(v) else str(v) for v in row)
                 for row in df.itertuples(index=False)
@@ -7953,6 +7981,11 @@ async def mysql_write_table(body: dict):
             if rows_to_insert:
                 await cur.executemany(insert_sql, rows_to_insert)
             await conn.commit()
+            if swap_old:
+                old_name = f"{dest_table[:40]}__old_{uuid.uuid4().hex[:8]}"
+                await cur.execute(
+                    f"RENAME TABLE `{dest_table}` TO `{old_name}`, `{work_table}` TO `{dest_table}`")
+                await cur.execute(f"DROP TABLE `{old_name}`")
         conn.close()
         print(f"✅ MySQL write-back: {dest_table} — {len(df)} rows ({mode})")
         return {"success": True, "rows_written": len(df), "table": dest_table}
@@ -7961,6 +7994,9 @@ async def mysql_write_table(body: dict):
     except Exception as e:
         try:
             await conn.rollback()
+            if swap_old:
+                async with conn.cursor() as cur2:
+                    await cur2.execute(f"DROP TABLE IF EXISTS `{work_table}`")
             conn.close()
         except Exception:
             pass
@@ -8207,6 +8243,8 @@ async def postgres_write_table(body: dict):
                 col_defs.append(f'"{nm}" BIGINT')
             elif pd.api.types.is_float_dtype(df[col]):
                 col_defs.append(f'"{nm}" DOUBLE PRECISION')
+            elif _is_iso_date_column(df[col]):
+                col_defs.append(f'"{nm}" DATE')
             else:
                 col_defs.append(f'"{nm}" TEXT')
 
@@ -9093,6 +9131,7 @@ async def rest_fetch_endpoint(body: dict):
         return flat
 
     all_rows = []
+    partial_reason = None
 
     try:
         async with aiohttp_lib.ClientSession() as session:
@@ -9117,6 +9156,7 @@ async def rest_fetch_endpoint(body: dict):
                     if response.status >= 400:
                         if not all_rows:
                             return {"error": f"HTTP {response.status}: {await response.text()}"}
+                        partial_reason = f"The server answered HTTP {response.status} on page {pages_fetched + 1}, so only the first {pages_fetched} page(s) were loaded."
                         break
 
                     content_type = response.content_type or ""
@@ -9149,16 +9189,17 @@ async def rest_fetch_endpoint(body: dict):
                 if len(page_rows) < page_size:
                     break  # Last page
                 if pages_fetched >= max_pages:
+                    partial_reason = f"Stopped after {max_pages} pages ({len(all_rows)} rows). The API may have more pages."
                     break
 
     except aiohttp_lib.ClientSSLError as e:
         if all_rows:
-            pass  # Use what we got
+            partial_reason = f"Loading stopped early: {e}"
         else:
             return {"error": f"SSL error: {str(e)}. Try disabling SSL verification."}
     except Exception as e:
         if all_rows:
-            pass
+            partial_reason = f"Loading stopped early: {e}"
         else:
             return {"error": str(e)}
 
@@ -9181,6 +9222,8 @@ async def rest_fetch_endpoint(body: dict):
         "filename": filename,
         "endpoint": endpoint,
         "url": url,
+        "truncated": bool(partial_reason),
+        "warning": partial_reason,
     }
 
 
