@@ -9264,6 +9264,8 @@ async def rest_fetch_endpoint(body: dict):
         return {"error": "No data returned from endpoint. Check URL, authentication, and data_path."}
 
     df = pd.DataFrame(all_rows)
+    if len(df.columns) == 0:
+        return {"error": "The endpoint answered, but with an empty object and no fields. Check the URL and data_path."}
     # Ensure all values are JSON/CSV safe
     for col in df.columns:
         df[col] = df[col].apply(lambda x: json.dumps(x) if isinstance(x, (dict, list)) else x)
