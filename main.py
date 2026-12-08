@@ -2485,6 +2485,41 @@ Reply with ONLY the Python code, nothing else, no markdown, no backticks."""
         return df, f"AI custom rule failed: {e}"
 
 
+# Words the date reader understands. A value holding any other word (a lower-case word, or a
+# long one) can never be read as a date, so it never needs the slow per-value guess.
+_DATE_WORDS = {
+    "jan", "january", "feb", "february", "mar", "march", "apr", "april", "may", "jun", "june",
+    "jul", "july", "aug", "august", "sep", "sept", "september", "oct", "october", "nov", "november",
+    "dec", "december", "mon", "monday", "tue", "tues", "tuesday", "wed", "wednesday", "thu", "thur",
+    "thurs", "thursday", "fri", "friday", "sat", "saturday", "sun", "sunday",
+    "am", "pm", "a", "p", "t", "z", "utc", "gmt", "at", "on", "and", "ad", "m", "of", "st", "nd", "rd", "th", "now", "today", "h", "hr", "hrs", "hour", "hours", "min", "mins", "minute", "minutes", "s", "sec", "secs", "second", "seconds", "ms", "d", "day", "days", "w", "week", "weeks", "y", "year", "years",
+}
+_ALPHA_RUN = _re.compile(r"[A-Za-z]+")
+
+
+def _value_cannot_be_date(v) -> bool:
+    for w in _ALPHA_RUN.findall(v):
+        if w.lower() in _DATE_WORDS:
+            continue
+        if w.isupper() and len(w) <= 5:
+            continue  # could be a time zone name such as EST
+        return True
+    return False
+
+
+def _cannot_be_mostly_dates(col: "pd.Series") -> bool:
+    """True when at most half of the column could possibly be read as dates."""
+    non_null = col.dropna()
+    if non_null.empty:
+        return True
+    uniques = non_null.astype(str).unique()
+    hopeless = {u for u in uniques if _value_cannot_be_date(u)}
+    if not hopeless:
+        return False
+    possible = int((~non_null.astype(str).isin(hopeless)).sum())
+    return possible <= len(col) * 0.5
+
+
 async def _apply_transformations(df: pd.DataFrame, transformations: list) -> tuple[pd.DataFrame, list]:
     """
     Deterministic steps mirror /api/clean-data, grouped by type (order-
@@ -2529,6 +2564,10 @@ async def _apply_transformations(df: pd.DataFrame, transformations: list) -> tup
     if "fix_dates" in types_present:
         for col in df.select_dtypes(include="object").columns:
             try:
+                # Skip the slow guess when the column cannot reach the 50% mark anyway
+                # (names, emails and other text). The result is the same as before.
+                if _cannot_be_mostly_dates(df[col]):
+                    continue
                 parsed = pd.to_datetime(df[col], errors="coerce")
                 if parsed.notna().sum() > len(df) * 0.5:
                     df[col] = parsed.dt.strftime("%Y-%m-%d")
