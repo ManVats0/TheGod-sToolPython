@@ -2181,11 +2181,23 @@ def _is_safe_readonly_sql(sql: str) -> tuple[bool, str]:
     lowered = stripped.lower()
     if not (lowered.startswith("select") or lowered.startswith("with")):
         return False, "Only SELECT / WITH queries are allowed."
+    # Words inside quotes are data, not commands: "WHERE note LIKE '%update %'" is fine.
+    unquoted = re.sub(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"", " ", lowered)
     blocked = ["attach ", "pragma ", "copy ", "install ", "load ", "create ",
             "insert ", "update ", "delete ", "drop ", "call "]
-    if any(b in lowered for b in blocked):
+    if any(b in unquoted + " " for b in blocked):
         return False, "Query contains a disallowed keyword."
     return True, ""
+
+
+def _duckdb_connect():
+    """An in-memory DuckDB with no way to reach the server's files or network.
+    Without this a SELECT such as read_text('/proc/self/environ') returns the server's secrets."""
+    import duckdb
+    con = duckdb.connect(database=":memory:")
+    con.execute("SET enable_external_access=false")
+    con.execute("SET lock_configuration=true")
+    return con
 
 
 async def _apply_sql_custom_step(df: pd.DataFrame, sql: str) -> tuple[pd.DataFrame, str | None]:
@@ -2194,7 +2206,7 @@ async def _apply_sql_custom_step(df: pd.DataFrame, sql: str) -> tuple[pd.DataFra
     if not ok:
         return df, reason
     try:
-        con = duckdb.connect(database=":memory:")
+        con = _duckdb_connect()
         con.register("source", df)
         result_df = con.execute(sql).fetchdf()
         con.close()
@@ -3162,6 +3174,11 @@ async def _run_pipeline(pipeline: dict, triggered_by: str = "manual") -> dict:
 
         df, transform_steps = await _apply_transformations(df, pipeline.get("transformations", []))
         steps_log.extend(transform_steps)
+        # A cleaning step that failed must stop the run. Carrying on would write the
+        # uncleaned data over the destination and still report success.
+        _bad = next((t for t in transform_steps if t.get("status") == "failed"), None)
+        if _bad:
+            raise RuntimeError(f"The step \"{_bad.get('name')}\" failed, so nothing was written. {_bad.get('message') or ''}".strip())
 
         rows_out = len(df)
         dest_conn_id = pipeline.get("destinationConnectionId")
@@ -6292,19 +6309,10 @@ async def sql_clean(
     import duckdb
     import re
 
-    # ── Safety: only allow read-only SELECT/WITH statements ──
-    # Strip comments FIRST so a query starting with a "-- header" block
-    # (e.g. the auto-generated pipeline SQL) is correctly recognized as
-    # starting with SELECT/WITH instead of being misread as "--...".
-    _no_block_comments = re.sub(r"/\*.*?\*/", "", sql, flags=re.DOTALL)
-    _no_line_comments = re.sub(r"--[^\n]*", "", _no_block_comments)
-    stripped = _no_line_comments.strip().lstrip("(").strip()
-    lowered = stripped.lower()
-    if not (lowered.startswith("select") or lowered.startswith("with")):
-        return {"success": False, "error": "Only SELECT / WITH queries are allowed. Statements like INSERT, DELETE, DROP, ATTACH, COPY, or PRAGMA are blocked."}
-    blocked = ["attach ", "pragma ", "copy ", "install ", "load ", "create ", "insert ", "update ", "delete ", "drop ", "call "]
-    if any(b in lowered for b in blocked):
-        return {"success": False, "error": "Query contains a disallowed keyword. Only read-only SELECT queries are permitted."}
+    # Safety: read-only SELECT / WITH only (same rule as pipeline SQL steps)
+    _ok, _why = _is_safe_readonly_sql(sql)
+    if not _ok:
+        return {"success": False, "error": _why}
 
     contents = await file.read()
     try:
@@ -6315,7 +6323,7 @@ async def sql_clean(
         return {"success": False, "error": f"Could not read source CSV: {e}"}
 
     try:
-        con = duckdb.connect(database=":memory:")
+        con = _duckdb_connect()
         con.register("source", df)   # the table name your SQL should query: FROM source
         result_df = con.execute(sql).fetchdf()
         con.close()
