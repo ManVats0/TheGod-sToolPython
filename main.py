@@ -3174,10 +3174,15 @@ async def _write_destination_df(conn_type: str, cfg: dict, creds: dict, df: pd.D
             raise RuntimeError(f"Google Sheets write failed: {result.get('error')}")
         return result
 
-    raise RuntimeError(
-        f"Destination type '{conn_type}' is not supported by the server-side executor "
-        f"(GA4 is read-only by design — it has no write-back path)."
-    )
+    if conn_type == "google_sheets":
+        raise RuntimeError(
+            "This pipeline still uses an old Google Sheets link that only works while you are logged in "
+            "in your browser. Open the pipeline in Flow, pick the Google Sheet again and save it. "
+            "That links the sheet for server and scheduled runs."
+        )
+    if conn_type == "ga4":
+        raise RuntimeError("Google Analytics (GA4) is read-only, so it cannot be used as a destination.")
+    raise RuntimeError(f"Destination type '{conn_type}' is not supported for server runs.")
 
 
 async def _run_pipeline(pipeline: dict, triggered_by: str = "manual") -> dict:
