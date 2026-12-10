@@ -192,6 +192,89 @@ async def main_run():
     r = await run(p)
     rec('DuckDB SQL step cannot read server files (read_text on /proc/self/environ)', r.get('status') != 'success', str(r.get('error'))[:140])
 
+    # ---- Looker Studio: the cleaned data of every source can be sent to a NEW Google Sheet ----
+    # Google is replaced by an in-memory stand-in; this checks our code, not a live Google account.
+    from types import SimpleNamespace
+    from unittest import mock
+    class FReq:
+        def __init__(s, r, cb=None): s.r = r; s.cb = cb
+        def execute(s):
+            if s.cb: s.cb()
+            return s.r
+    class FakeSheets:
+        def __init__(s): s.grid = []; s.rows = 1000; s.cols = 26; s.titles = []
+        def spreadsheets(s): return s
+        def create(s, **kw): s.titles.append(kw['body']['properties']['title']); return FReq({'spreadsheetId': 'SID', 'sheets': [{'properties': {'sheetId': 42, 'title': 'Sheet1'}}]})
+        def batchUpdate(s, **kw):
+            g = kw['body']['requests'][0]['updateSheetProperties']['properties']['gridProperties']; s.rows, s.cols = g['rowCount'], g['columnCount']; return FReq({})
+        def values(s): return s
+        def update(s, **kw):
+            start = int(kw['range'].split('!A')[1]); vals = kw['body']['values']
+            assert start - 1 + len(vals) <= s.rows and all(len(r) <= s.cols for r in vals), 'writes past the sheet grid'
+            def put():
+                while len(s.grid) < start - 1: s.grid.append([])
+                s.grid[start - 1:start - 1 + len(vals)] = vals
+            return FReq({}, put)
+    async def make_sheet(csv_text, signed_in=True):
+        fake = FakeSheets()
+        async def fake_auth(request, perm=None): return {'userId': USER, 'orgId': ORG}, None
+        async def fake_sess(request, ctx, sid=''): return ('sid', {'access_token': 'x', 'refresh_token': 'r'}) if signed_in else ('', {})
+        with mock.patch.object(main, '_auth', fake_auth), mock.patch.object(main, '_owned_google_session', fake_sess), \
+             mock.patch.object(main, 'build', lambda *a, **kw: fake), mock.patch.object(main, 'Credentials', lambda **kw: SimpleNamespace(refresh_token='r', expired=False, token='x')):
+            out = await main.create_google_sheet_from_csv(SimpleNamespace(), {'name': 'test', 'csvData': csv_text})
+        return out, fake
+    for key, label in [('csv', 'CSV file'), ('mysql', 'MySQL'), ('pg', 'PostgreSQL'), ('mongo', 'MongoDB'), ('s3', 'AWS S3 file'), ('gcs', 'Google Cloud Storage file'), ('dy', 'AWS DynamoDB'), ('rest', 'REST API')]:
+        conn = await main.get_decrypted_connection(k[key], ORG, USER)
+        raw = await main._fetch_source_df(conn['type'], conn.get('config', {}), conn.get('credentials', {}))
+        cleaned, _ = await main._apply_transformations(raw, [{'type': 'remove_duplicates'}, {'type': 'remove_empty_rows'}])
+        out, fake = await make_sheet(csvtext(cleaned))
+        ok = isinstance(out, dict) and out.get('success') and out.get('rows') == len(cleaned) and out.get('worksheetId') == '42' and fake.grid and fake.grid[0] == [str(c) for c in cleaned.columns]
+        if ok:
+            for i in range(len(cleaned)):
+                for j, col in enumerate(cleaned.columns):
+                    a, b = cleaned.iloc[i][col], fake.grid[i + 1][j]
+                    same_v = (abs(float(a) - float(b)) < 1e-9) if isinstance(a, (int, float, np.integer, np.floating)) and not pd.isna(a) else (str(b) == ('' if pd.isna(a) else str(a)))
+                    if not same_v: ok = False; break
+                if not ok: break
+        rec(f'Looker Studio: cleaned {label} data lands in a new Google Sheet, same rows, columns and values ({len(cleaned)} rows)', ok, getattr(out, 'body', out) if not ok else '')
+    odd = 'name,amount,note\n"Zoë, Ñ",-5.5,=HYPERLINK(""http://x"")\nB,"1,234",+1+1\nC,,@sum\n'
+    out, fake = await make_sheet(odd)
+    g = fake.grid
+    rec('Looker Studio: text starting with = + @ is made safe (no formulas run), negatives and accents kept', out.get('success') and g[1][0] == 'Zoë, Ñ' and g[1][1] == '-5.5' and g[1][2].startswith("'=") and g[2][2].startswith("'+") and g[3][2].startswith("'@") and g[3][1] == '', g)
+    out, _ = await make_sheet(csvtext(base), signed_in=False)
+    rec('Looker Studio: not signed in to Google gives a clear 401', getattr(out, 'status_code', 0) == 401 and 'Connect Google' in out.body.decode(), getattr(out, 'body', ''))
+    out, _ = await make_sheet('   ')
+    rec('Looker Studio: no data gives a clear 400', getattr(out, 'status_code', 0) == 400, getattr(out, 'body', ''))
+    main.MAX_NEW_SHEET_CELLS = 100
+    out, _ = await make_sheet(csvtext(base)); main.MAX_NEW_SHEET_CELLS = 2_000_000
+    rec('Looker Studio: a file over the cell limit is refused with a plain message', getattr(out, 'status_code', 0) == 400 and b'too big' in out.body, getattr(out, 'body', ''))
+    big = pd.DataFrame({'a': range(45000), 'b': ['x'] * 45000})
+    out, fake = await make_sheet(csvtext(big))
+    rec('Looker Studio: 45,000 rows are written in chunks and all arrive', out.get('success') and len(fake.grid) == 45001 and fake.grid[-1][0] == '44999', len(fake.grid))
+
+    # ---- Analyse step on every source: it must find the problems we planted and hand back the file the Looker card sends ----
+    import httpx
+    async def fake_ctx(request): return {'userId': USER, 'email': 't@x.com', 'orgId': ORG, 'roleKey': 'owner', 'permissions': {'connection.edit': True, 'analysis.run': True}, 'orgOwnerId': USER}
+    async def analyse(conn_id, name, table=''):
+        data = {'source_name': name, 'connection_id': conn_id, 'mysql_table': table}
+        with mock.patch.object(main, '_get_ctx', fake_ctx):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url='http://t', timeout=120) as hc:
+                r = await hc.post('/api/analyze', data=data, headers={'Authorization': 'Bearer test'})
+        return r
+    for key, label in [('mysql', 'MySQL'), ('pg', 'PostgreSQL'), ('mongo', 'MongoDB'), ('s3', 'AWS S3 file'), ('gcs', 'Google Cloud Storage file'), ('dy', 'AWS DynamoDB'), ('rest', 'REST API'), ('csv', 'CSV file')]:
+        try:
+            r = await analyse(k[key], f'{key}-test', {'mysql': 'e2e_src', 'pg': 'e2e_src', 'mongo': 'src'}.get(key, '')); j = r.json() if r.status_code == 200 else {}
+            oshape = (j.get('shape') or [0])[0]; of = j.get('original_file', '')
+            ok = r.status_code == 200 and not j.get('error') and oshape in (400, 465) and of.startswith('/api/download/')
+            dupn = (j.get('problem_counts') or {}).get('duplicates', 0)
+            has_dups = dupn > 0 if key in ('mysql', 'pg', 'mongo', 'csv', 's3', 'gcs') else True
+            fcsv = None
+            if ok:
+                fr = await httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url='http://t').get(of); fcsv = pd.read_csv(io.StringIO(fr.text)); ok = len(fcsv) == oshape
+            rec(f'Analyse on {label}: finds data, flags duplicates, returns a downloadable copy ({oshape} rows)', ok and has_dups, (r.text[:200] if not ok else f'duplicates flagged: {dupn}'))
+        except Exception as e:
+            rec(f'Analyse on {label}', False, repr(e)[:200])
+
     # ---- failures are reported, and logged ----
     bad = await add_conn('mysql', {**MY, 'table': 'e2e_src'}, {'user': 't', 'password': 'wrong'})
     p = await make_pipeline('bad', bad, k['pg_out']); r = await run(p)

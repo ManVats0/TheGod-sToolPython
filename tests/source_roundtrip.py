@@ -21,6 +21,9 @@ def messy(n):
     })
 
 def same(a, b):
+    # databases do not promise any row order, so compare by id
+    if 'id' in a.columns and 'id' in b.columns:
+        a = a.sort_values('id').reset_index(drop=True); b = b.sort_values('id').reset_index(drop=True)
     if len(a) != len(b): return f'rows {len(a)} vs {len(b)}'
     if list(a.columns) != list(b.columns): return f'cols {list(a.columns)} vs {list(b.columns)}'
     for c in a.columns:
