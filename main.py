@@ -6966,7 +6966,7 @@ async def get_sheet_data(request: Request, sheet_id: str, tab: str = "Sheet1"):
 MAX_NEW_SHEET_CELLS = 2_000_000
 
 
-def _sheet_cell(v: str):
+def _new_sheet_text_cell(v: str):
     """Plain text stays text, numbers become numbers. Text that starts with = + - @ gets a
     leading apostrophe so Google never runs it as a formula."""
     if v == "":
@@ -6987,7 +6987,7 @@ def _create_sheet_from_csv_sync(creds, title: str, csv_text: str) -> dict:
             f"This file is too big for a new Google Sheet here ({n_rows:,} rows x {n_cols} columns). "
             f"The limit is {MAX_NEW_SHEET_CELLS:,} cells. Clean a smaller part, or send it to BigQuery instead."
         )
-    rows = [[str(c) for c in df.columns]] + [[_sheet_cell(v) for v in r] for r in df.itertuples(index=False, name=None)]
+    rows = [[str(c) for c in df.columns]] + [[_new_sheet_text_cell(v) for v in r] for r in df.itertuples(index=False, name=None)]
     service = build("sheets", "v4", credentials=creds, cache_discovery=False)
     created = service.spreadsheets().create(
         body={"properties": {"title": title[:200] or "The God's Tool data"}},
