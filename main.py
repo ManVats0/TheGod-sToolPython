@@ -6963,6 +6963,91 @@ async def get_sheet_data(request: Request, sheet_id: str, tab: str = "Sheet1"):
         return {"error": str(e)}
 
 
+MAX_NEW_SHEET_CELLS = 2_000_000
+
+
+def _sheet_cell(v: str):
+    """Plain text stays text, numbers become numbers. Text that starts with = + - @ gets a
+    leading apostrophe so Google never runs it as a formula."""
+    if v == "":
+        return ""
+    try:
+        float(v)
+        return v
+    except ValueError:
+        pass
+    return "'" + v if v[0] in "=+-@" else v
+
+
+def _create_sheet_from_csv_sync(creds, title: str, csv_text: str) -> dict:
+    df = pd.read_csv(io.StringIO(csv_text), dtype=str, keep_default_na=False)
+    n_rows, n_cols = len(df) + 1, max(len(df.columns), 1)
+    if n_rows * n_cols > MAX_NEW_SHEET_CELLS:
+        raise ValueError(
+            f"This file is too big for a new Google Sheet here ({n_rows:,} rows x {n_cols} columns). "
+            f"The limit is {MAX_NEW_SHEET_CELLS:,} cells. Clean a smaller part, or send it to BigQuery instead."
+        )
+    rows = [[str(c) for c in df.columns]] + [[_sheet_cell(v) for v in r] for r in df.itertuples(index=False, name=None)]
+    service = build("sheets", "v4", credentials=creds, cache_discovery=False)
+    created = service.spreadsheets().create(
+        body={"properties": {"title": title[:200] or "The God's Tool data"}},
+        fields="spreadsheetId,sheets.properties",
+    ).execute()
+    sheet_id = created["spreadsheetId"]
+    props = created["sheets"][0]["properties"]
+    gid, tab = props["sheetId"], props["title"]
+    service.spreadsheets().batchUpdate(spreadsheetId=sheet_id, body={"requests": [{
+        "updateSheetProperties": {
+            "properties": {"sheetId": gid, "gridProperties": {"rowCount": max(n_rows, 2), "columnCount": n_cols}},
+            "fields": "gridProperties(rowCount,columnCount)",
+        }}]}).execute()
+    step = 20000
+    for start in range(0, n_rows, step):
+        service.spreadsheets().values().update(
+            spreadsheetId=sheet_id, range=f"'{tab}'!A{start + 1}",
+            valueInputOption="USER_ENTERED", body={"values": rows[start:start + step]},
+        ).execute()
+    return {"sheetId": sheet_id, "worksheetId": str(gid), "rows": n_rows - 1, "cols": n_cols,
+            "url": f"https://docs.google.com/spreadsheets/d/{sheet_id}"}
+
+
+@app.post("/api/google/create-sheet")
+async def create_google_sheet_from_csv(request: Request, body: dict):
+    """Makes a NEW Google Sheet in the caller's own Google account from CSV text, so it can be
+    opened in Looker Studio. Never touches an existing sheet."""
+    ctx, err = await _auth(request)
+    if err:
+        return err
+    csv_text = str(body.get("csvData") or "")
+    if not csv_text.strip():
+        return JSONResponse(status_code=400, content={"error": "There is no data to send."})
+    sid, tokens = await _owned_google_session(request, ctx, str(body.get("sessionId") or "").strip())
+    if not sid or not (tokens.get("access_token") or tokens.get("refresh_token")):
+        return JSONResponse(status_code=401, content={"error": "Not signed in to Google. Connect Google Sheets first."})
+    try:
+        creds = Credentials(
+            token=tokens.get("access_token"), refresh_token=tokens.get("refresh_token"),
+            token_uri=tokens.get("token_uri", "https://oauth2.googleapis.com/token"),
+            client_id=tokens.get("client_id", GOOGLE_CLIENT_ID),
+            client_secret=tokens.get("client_secret", GOOGLE_CLIENT_SECRET),
+            scopes=tokens.get("scopes"),
+        )
+        if creds.refresh_token and (creds.expired or not creds.token):
+            await asyncio.to_thread(creds.refresh, GoogleAuthRequest())
+            tokens["access_token"] = creds.token
+            await _save_session_tokens(sid, tokens)
+        title = str(body.get("name") or "").strip() or "The God's Tool data"
+        out = await asyncio.to_thread(_create_sheet_from_csv_sync, creds, title, csv_text)
+        await log_audit(ctx["userId"], "google_sheet.created", "google_sheet", out["sheetId"],
+                        metadata={"rows": out["rows"], "cols": out["cols"]}, resource_name=title)
+        return {"success": True, **out}
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
+    except Exception as e:
+        print(f"create-sheet failed: {e}")
+        return JSONResponse(status_code=502, content={"error": "Google could not create the sheet. Sign in with Google again and try once more."})
+
+
 @app.post("/api/auth/google/sheets/{sheet_id}/import")
 async def import_sheet_as_source(request: Request, sheet_id: str, tab: str = "Sheet1"):
     ctx, err = await _auth(request)
