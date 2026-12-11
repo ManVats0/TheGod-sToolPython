@@ -275,6 +275,14 @@ async def main_run():
         except Exception as e:
             rec(f'Analyse on {label}', False, repr(e)[:200])
 
+    # ---- Analyse must never hand out someone else's upload ----
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url='http://t', timeout=60) as hc:
+        r1 = await hc.post('/api/analyze', data={'source_name': 'made-up-name'})
+        with mock.patch.object(main, '_get_ctx', fake_ctx):
+            r2 = await hc.post('/api/analyze', data={'source_name': 'made-up-name'}, headers={'Authorization': 'Bearer test'})
+    rec('Analyse: a made-up source name with no login returns no data (401)', r1.status_code == 401 and 'sample_data' not in r1.text, r1.text[:120])
+    rec('Analyse: a made-up source name when signed in returns "No file found", never another upload', 'sample_data' not in r2.text and 'No file found' in r2.text, r2.text[:120])
+
     # ---- failures are reported, and logged ----
     bad = await add_conn('mysql', {**MY, 'table': 'e2e_src'}, {'user': 't', 'password': 'wrong'})
     p = await make_pipeline('bad', bad, k['pg_out']); r = await run(p)

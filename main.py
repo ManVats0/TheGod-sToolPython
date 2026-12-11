@@ -5699,19 +5699,16 @@ async def analyze(
             return {"error": f"REST API fetch failed: {str(e)}"}
 
     elif source_name:
+        # Only signed-in callers may analyse a previously imported file by name. Without this,
+        # anyone could ask for a made-up name and be handed another user's newest upload.
+        if analyze_ctx is None:
+            return JSONResponse(status_code=401, content={"error": "Sign in to analyse a saved source."})
         # Look for a previously-imported CSV in uploads/
         candidates = sorted(
             Path(UPLOAD_DIR).glob(f"gsheet_*_{source_name[:20].replace(' ','_')}*.csv"),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
-        if not candidates:
-            # Fallback: find any CSV with the source name in it
-            candidates = sorted(
-                Path(UPLOAD_DIR).glob("*.csv"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
         if not candidates:
             return {"error": f"No file found for source '{source_name}'"}
         contents = candidates[0].read_bytes()
