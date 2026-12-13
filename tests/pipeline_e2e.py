@@ -38,8 +38,10 @@ def csvtext(df):
     b = io.StringIO(); df.to_csv(b, index=False); return b.getvalue()
 
 async def add_conn(ctype, cfg, creds):
-    r = await main.mongo_db.connections.insert_one(dict(orgId=ORG, type=ctype, name=f'{ctype}-test', config=cfg,
-        credentialsEncrypted=main.encrypt_credentials(creds) if creds else None, createdBy=USER, createdAt=datetime.now()))
+    r = await main.mongo_db.connections.insert_one(dict(
+        orgId=ORG, type=ctype, name=f'{ctype}-test', config=cfg,
+        credentialsEncrypted=main.encrypt_credentials(creds) if creds else None,
+        createdBy=USER, createdAt=datetime.now()))
     return str(r.inserted_id)
 
 async def make_pipeline(name, src, dst, mode='replace', transforms=None, **extra):
