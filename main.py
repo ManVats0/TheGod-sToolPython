@@ -3246,7 +3246,7 @@ async def _run_pipeline(pipeline: dict, triggered_by: str = "manual") -> dict:
                 actor_type="user" if triggered_by == "manual" else "scheduler",
             )
         else:
-            filename = f"pipeline_{pipeline_id}_{uuid.uuid4().hex[:8]}.csv"
+            filename = f"pipeline_{pipeline_id}_{uuid.uuid4().hex}.csv"
             df.to_csv(os.path.join(UPLOAD_DIR, filename), index=False)
             result_info = {"download_url": f"/api/download/{filename}"}
 
@@ -3903,7 +3903,7 @@ async def add_org_member(request: Request, body: dict):
     target_user_id = (body.get("userId") or "").strip()
     role_key = (body.get("roleKey") or "").strip()
     if not target_user_id or not role_key:
-        return {"error": "userId and roleKey are required"}
+        return JSONResponse(status_code=400, content={"error": "userId and roleKey are required"})
 
     ctx = await _get_permissions(user["userId"])
     org_id = ctx["membership"]["orgId"]
@@ -3911,7 +3911,7 @@ async def add_org_member(request: Request, body: dict):
     role_def = await mongo_db.role_definitions.find_one({"orgId": org_id, "key": role_key})
     if not role_def:
         if role_key not in DEFAULT_ROLE_PERMISSIONS:
-            return {"error": f"Unknown role '{role_key}' for this organization"}
+            return JSONResponse(status_code=400, content={"error": f"Unknown role '{role_key}' for this organization"})
         role_def = {
             "orgId": org_id, "key": role_key,
             "name": role_key.capitalize(),
@@ -3922,7 +3922,7 @@ async def add_org_member(request: Request, body: dict):
 
     existing = await mongo_db.org_members.find_one({"userId": target_user_id, "orgId": org_id, "status": "active"})
     if existing:
-        return {"error": "This user is already a member of your organization."}
+        return JSONResponse(status_code=409, content={"error": "This user is already a member of your organization."})
     seat_err = await _seat_error(org_id)
     if seat_err:
         return seat_err
@@ -3953,23 +3953,23 @@ async def update_org_member_role(request: Request, target_user_id: str, body: di
 
     new_role = (body.get("roleKey") or "").strip()
     if not new_role:
-        return {"error": "roleKey is required"}
+        return JSONResponse(status_code=400, content={"error": "roleKey is required"})
     if new_role not in ASSIGNABLE_ROLES:
-        return {"error": "Role must be one of: admin, steward, editor, viewer."}
+        return JSONResponse(status_code=400, content={"error": "Role must be one of: admin, steward, editor, viewer."})
     if target_user_id == ctx["userId"]:
-        return {"error": "You cannot change or remove yourself."}
+        return JSONResponse(status_code=400, content={"error": "You cannot change or remove yourself."})
     org_id = ctx["orgId"]
 
     member = await mongo_db.org_members.find_one({"orgId": org_id, "userId": target_user_id})
     if not member:
-        return {"error": "Member not found in this organization"}
+        return JSONResponse(status_code=404, content={"error": "Member not found in this organization"})
     if member.get("roleKey") == "owner":
-        return {"error": "Cannot change the organization owner's role here."}
+        return JSONResponse(status_code=403, content={"error": "Cannot change the organization owner's role here."})
 
     role_def = await mongo_db.role_definitions.find_one({"orgId": org_id, "key": new_role})
     if not role_def:
         if new_role not in DEFAULT_ROLE_PERMISSIONS:
-            return {"error": f"Unknown role '{new_role}' for this organization"}
+            return JSONResponse(status_code=400, content={"error": f"Unknown role '{new_role}' for this organization"})
         role_def = {
             "orgId": org_id, "key": new_role,
             "name": new_role.capitalize(),
@@ -3999,14 +3999,14 @@ async def remove_org_member(request: Request, target_user_id: str):
     if err:
         return err
     if target_user_id == ctx["userId"]:
-        return {"error": "You cannot change or remove yourself."}
+        return JSONResponse(status_code=400, content={"error": "You cannot change or remove yourself."})
     org_id = ctx["orgId"]
 
     member = await mongo_db.org_members.find_one({"orgId": org_id, "userId": target_user_id})
     if not member:
-        return {"error": "Member not found in this organization"}
+        return JSONResponse(status_code=404, content={"error": "Member not found in this organization"})
     if member.get("roleKey") == "owner":
-        return {"error": "Cannot remove the organization owner."}
+        return JSONResponse(status_code=403, content={"error": "Cannot remove the organization owner."})
 
     result = await mongo_db.org_members.delete_one({"orgId": org_id, "userId": target_user_id})
     await mongo_db.org_prefs.delete_one({"userId": target_user_id, "activeOrgId": org_id})
@@ -4711,7 +4711,7 @@ async def export_audit_logs(
         row["changes"] = json.dumps(d.get("changes")) if d.get("changes") else ""
         writer.writerow(row)
 
-    export_filename = f"audit_log_export_{uuid.uuid4().hex[:8]}.csv"
+    export_filename = f"audit_log_export_{uuid.uuid4().hex}.csv"
     export_path = os.path.join(UPLOAD_DIR, export_filename)
     with open(export_path, "w", newline="") as f:
         f.write(buf.getvalue())
@@ -5309,7 +5309,7 @@ async def mysql_fetch_table(body: dict):
         try:
             rows = await _query_via_agent(agent_key, f"SELECT * FROM `{table}` LIMIT 50000")
             df = pd.DataFrame(rows)
-            filename = f"mysql_{database}_{table}_{uuid.uuid4().hex[:6]}.csv"
+            filename = f"mysql_{database}_{table}_{uuid.uuid4().hex}.csv"
             filepath = os.path.join(UPLOAD_DIR, filename)
             df.to_csv(filepath, index=False)
             print(f"✅ MySQL fetch-table (via tunnel): {database}.{table} — {len(df)} rows")
@@ -5336,7 +5336,7 @@ async def mysql_fetch_table(body: dict):
 
         df = pd.DataFrame(list(rows))
         truncated = total_rows > len(df)
-        filename = f"mysql_{database}_{table}_{uuid.uuid4().hex[:6]}.csv"
+        filename = f"mysql_{database}_{table}_{uuid.uuid4().hex}.csv"
         filepath = os.path.join(UPLOAD_DIR, filename)
         df.to_csv(filepath, index=False)
         print(f"✅ MySQL fetch-table: {database}.{table} — {len(df)} rows")
@@ -5444,6 +5444,11 @@ async def analyze(
             return JSONResponse(status_code=404, content={"error": "Connection not found"})
         if not _conn_allowed(analyze_ctx, _c):
             return JSONResponse(status_code=403, content={"error": _RESTRICTED_MSG})
+        # Database and cloud sources are part of the paid plans. A workspace whose plan ended keeps the saved
+        # source but cannot read from it until it upgrades. Teams use the plan of the workspace owner.
+        if _c["type"] not in FREE_SOURCE_TYPES and not _is_paid(await _effective_plan(analyze_ctx["userId"])):
+            return _upgrade_response("connectors", "Database and cloud connectors are part of the paid plans. "
+                                     "Your saved source is kept. Upgrade to open it again.")
         if _c["type"] not in ("mysql", "postgres", "mongodb"):
             _cfg = dict(_c.get("config", {}))
             # frontend passes the chosen table/file/endpoint in mysql_table (reused field)
@@ -6410,7 +6415,8 @@ def download(filename: str):
     filepath = os.path.realpath(os.path.join(base_dir, filename))
     if os.path.commonpath([base_dir, filepath]) != base_dir or not os.path.isfile(filepath):
         return JSONResponse(status_code=404, content={"error": "File not found"})
-    return FileResponse(filepath, media_type="text/csv", filename=filename)
+    return FileResponse(filepath, media_type="text/csv", filename=filename,
+                        headers={"Cache-Control": "private, no-store", "X-Robots-Tag": "noindex"})
 
 
 @app.get("/download/agent.py")
@@ -6891,7 +6897,7 @@ async def sheet_to_csv(request: Request, body: dict):
 
         df, sheet_notes = _sheet_values_to_df(values)
         headers = list(df.columns)
-        filename = f"sheet_source_{uuid.uuid4().hex[:8]}.csv"
+        filename = f"sheet_source_{uuid.uuid4().hex}.csv"
         filepath = os.path.join(UPLOAD_DIR, filename)
         df.to_csv(filepath, index=False)
 
@@ -7107,7 +7113,7 @@ async def import_sheet_as_source(request: Request, sheet_id: str, tab: str = "Sh
         df, sheet_notes = _sheet_values_to_df(values)
         headers = list(df.columns)
         safe_name = sheet_name.replace(" ", "_").replace("/", "_")
-        filename = f"gsheet_{safe_name}_{uuid.uuid4().hex[:6]}.csv"
+        filename = f"gsheet_{safe_name}_{uuid.uuid4().hex}.csv"
         filepath = os.path.join(UPLOAD_DIR, filename)
         df.to_csv(filepath, index=False)
         return {
@@ -7258,7 +7264,7 @@ async def mongo_fetch_collection(body: dict):
                 if not rows:
                     return {"error": f"Collection '{collection}' is empty or has no documents"}
                 df = pd.DataFrame(rows)
-                filename = f"mongo_{database}_{collection}_{uuid.uuid4().hex[:6]}.csv"
+                filename = f"mongo_{database}_{collection}_{uuid.uuid4().hex}.csv"
                 filepath = os.path.join(UPLOAD_DIR, filename)
                 df.to_csv(filepath, index=False)
                 print(f"✅ MongoDB fetch-collection (via tunnel): {database}.{collection} — {len(df)} docs")
@@ -7293,7 +7299,7 @@ async def mongo_fetch_collection(body: dict):
             if df[col].apply(lambda x: isinstance(x, (dict, list))).any():
                 df[col] = df[col].apply(lambda x: json.dumps(x, default=str) if isinstance(x, (dict, list)) else x)
 
-        filename = f"mongo_{database}_{collection}_{uuid.uuid4().hex[:6]}.csv"
+        filename = f"mongo_{database}_{collection}_{uuid.uuid4().hex}.csv"
         filepath = os.path.join(UPLOAD_DIR, filename)
         df.to_csv(filepath, index=False)
         print(f"✅ MongoDB fetch-collection: {database}.{collection} — {len(df)} docs")
@@ -7515,7 +7521,7 @@ async def ga4_fetch_report(body: dict):
             df['date'] = df['date'].dt.strftime('%Y-%m-%d')
 
         safe_report = report_name.replace(':', '_').replace('/', '_').replace(' ', '_')[:40] if report_name else 'report'
-        filename = f"ga4_{property_id}_{safe_report}_{uuid.uuid4().hex[:6]}.csv"
+        filename = f"ga4_{property_id}_{safe_report}_{uuid.uuid4().hex}.csv"
         filepath = os.path.join(UPLOAD_DIR, filename)
         df.to_csv(filepath, index=False)
         print(f"✅ GA4 fetch-report: property={property_id}, {len(df)} rows, {len(df.columns)} cols")
@@ -7931,7 +7937,7 @@ Reply with ONLY the Python code, nothing else, no markdown, no backticks."""
 
         df_cleaned = _run_ai_code(code, df.copy())
 
-        filename = f"ai_custom_{uuid.uuid4().hex[:8]}.csv"
+        filename = f"ai_custom_{uuid.uuid4().hex}.csv"
         filepath = os.path.join(UPLOAD_DIR, filename)
         df_cleaned.to_csv(filepath, index=False)
 
@@ -8321,7 +8327,7 @@ async def postgres_fetch_table(body: dict):
         try:
             rows = await _query_via_agent(agent_key, f'SELECT * FROM "{table}" LIMIT 50000')
             df = pd.DataFrame(rows)
-            filename = f"postgres_{database}_{table}_{uuid.uuid4().hex[:6]}.csv"
+            filename = f"postgres_{database}_{table}_{uuid.uuid4().hex}.csv"
             filepath = os.path.join(UPLOAD_DIR, filename)
             df.to_csv(filepath, index=False)
             print(f"✅ PostgreSQL fetch-table (via tunnel): {database}.{table} — {len(df)} rows")
@@ -8363,7 +8369,7 @@ async def postgres_fetch_table(body: dict):
             safe_rows.append(safe)
 
         df = pd.DataFrame(safe_rows)
-        filename = f"postgres_{database}_{table}_{uuid.uuid4().hex[:6]}.csv"
+        filename = f"postgres_{database}_{table}_{uuid.uuid4().hex}.csv"
         filepath = os.path.join(UPLOAD_DIR, filename)
         df.to_csv(filepath, index=False)
         print(f"✅ PostgreSQL fetch-table: {database}.{table} — {len(df)} rows")
@@ -8588,7 +8594,7 @@ async def bigquery_fetch_table(body: dict):
             sql = f"SELECT * FROM `{project}.{dataset}.{table}` LIMIT 50000"
             rows = await _query_via_agent(agent_key, sql)
             df = pd.DataFrame(rows)
-            filename = f"bq_{project}_{dataset}_{table}_{uuid.uuid4().hex[:6]}.csv"
+            filename = f"bq_{project}_{dataset}_{table}_{uuid.uuid4().hex}.csv"
             filepath = os.path.join(UPLOAD_DIR, filename)
             df.to_csv(filepath, index=False)
             print(f"✅ BigQuery fetch-table (via tunnel): {project}.{dataset}.{table} — {len(df)} rows")
@@ -8618,7 +8624,7 @@ async def bigquery_fetch_table(body: dict):
         query = f"SELECT * FROM `{project}.{dataset}.{table}` LIMIT 500000"
         df = client.query(query).to_dataframe()
         truncated = total_rows > len(df)
-        filename = f"bq_{project}_{dataset}_{table}_{uuid.uuid4().hex[:6]}.csv"
+        filename = f"bq_{project}_{dataset}_{table}_{uuid.uuid4().hex}.csv"
         filepath = os.path.join(UPLOAD_DIR, filename)
         df.to_csv(filepath, index=False)
         print(f"✅ BigQuery fetch-table: {project}.{dataset}.{table} — {len(df)} rows")
@@ -8807,7 +8813,7 @@ async def gcs_fetch_file(body: dict):
         df = pd.read_csv(io.BytesIO(raw_bytes))
 
         safe_name = file_path.replace("/", "_").replace(" ", "_")
-        filename = f"gcs_{bucket}_{safe_name}_{uuid.uuid4().hex[:6]}.csv"
+        filename = f"gcs_{bucket}_{safe_name}_{uuid.uuid4().hex}.csv"
         filepath = os.path.join(UPLOAD_DIR, filename)
         df.to_csv(filepath, index=False)
         print(f"✅ GCS fetch-file: {bucket}/{file_path} — {len(df)} rows")
@@ -8988,7 +8994,7 @@ async def databricks_fetch_table(body: dict):
                 sql_query = f"SELECT * FROM {catalog}.{schema}.{table} LIMIT 50000"
                 rows = await _query_via_agent(key, sql_query)
                 df = pd.DataFrame(rows)
-                filename = f"databricks_{schema}_{table}_{uuid.uuid4().hex[:6]}.csv"
+                filename = f"databricks_{schema}_{table}_{uuid.uuid4().hex}.csv"
                 filepath = os.path.join(UPLOAD_DIR, filename)
                 df.to_csv(filepath, index=False)
                 print(f" Databricks fetch-table (via tunnel): {schema}.{table} — {len(df)} rows")
@@ -9017,7 +9023,7 @@ async def databricks_fetch_table(body: dict):
         rows, db_total_rows = await loop.run_in_executor(None, _fetch)
         df = pd.DataFrame(rows)
         db_truncated = db_total_rows > len(df)
-        filename = f"databricks_{schema}_{table}_{uuid.uuid4().hex[:6]}.csv"
+        filename = f"databricks_{schema}_{table}_{uuid.uuid4().hex}.csv"
         filepath = os.path.join(UPLOAD_DIR, filename)
         df.to_csv(filepath, index=False)
         print(f"✅ Databricks fetch-table: {schema}.{table} — {len(df)} rows")
@@ -9274,7 +9280,7 @@ async def rest_fetch_endpoint(body: dict):
             if not rows_agent:
                 return {"error": "No data returned from endpoint via tunnel agent."}
             df_agent = pd.DataFrame(rows_agent)
-            filename_agent = f"rest_{uuid.uuid4().hex[:8]}.csv"
+            filename_agent = f"rest_{uuid.uuid4().hex}.csv"
             filepath_agent = os.path.join(UPLOAD_DIR, filename_agent)
             df_agent.to_csv(filepath_agent, index=False)
             print(f"✅ REST API fetch (via tunnel): {url} — {len(df_agent)} rows")
@@ -9404,7 +9410,7 @@ async def rest_fetch_endpoint(body: dict):
     for col in df.columns:
         df[col] = df[col].apply(lambda x: json.dumps(x) if isinstance(x, (dict, list)) else x)
 
-    filename = f"rest_{uuid.uuid4().hex[:8]}.csv"
+    filename = f"rest_{uuid.uuid4().hex}.csv"
     filepath = os.path.join(UPLOAD_DIR, filename)
     df.to_csv(filepath, index=False)
     print(f"✅ REST API fetch: {url} — {len(df)} rows, {len(df.columns)} cols")
@@ -9955,7 +9961,7 @@ async def aws_fetch_table(body: dict):
                 try:
                     rows_agent = await _query_via_agent(agent_key, f'SELECT * FROM "{table}" LIMIT 50000')
                     df_agent = pd.DataFrame(rows_agent)
-                    filename_agent = f"aws_redshift_{uuid.uuid4().hex[:6]}.csv"
+                    filename_agent = f"aws_redshift_{uuid.uuid4().hex}.csv"
                     filepath_agent = os.path.join(UPLOAD_DIR, filename_agent)
                     df_agent.to_csv(filepath_agent, index=False)
                     print(f"✅ AWS Redshift fetch-table (via tunnel): {table} — {len(df_agent)} rows")
@@ -10096,7 +10102,7 @@ async def aws_fetch_table(body: dict):
     else:
         return {"error": f"Unknown service: {service}"}
 
-    filename = f"aws_{service}_{uuid.uuid4().hex[:6]}.csv"
+    filename = f"aws_{service}_{uuid.uuid4().hex}.csv"
     filepath = os.path.join(UPLOAD_DIR, filename)
     df.to_csv(filepath, index=False)
     print(f"✅ AWS fetch {service}/{table} — {len(df)} rows")
