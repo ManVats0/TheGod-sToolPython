@@ -53,3 +53,5 @@ motor
 cryptography
 pdfplumber
 openpyxl
+pyarrow
+db-dtypes
