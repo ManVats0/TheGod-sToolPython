@@ -17,9 +17,14 @@ MAX_ROWS_COUNTED = 20000
 PREVIEW_ROWS = 20
 FREE_DOWNLOAD_ROWS = 5000   # rows returned for the free download, same as the free plan's rows per run
 TRIES_PER_HOUR = 5
+# One free try per person. The page enforces 'one' in the browser. This is the server backstop for people who clear
+# their browser data. It counts only tries that worked, and allows a few per address per day because many people
+# can share one address (offices, mobile networks), so the first try of a newcomer is not wrongly refused.
+DAILY_SUCCESS_PER_IP = 3
 GLOBAL_TRIES_PER_HOUR = 400   # a ceiling for everyone together, in case the address header is faked
 
 _tries: dict[str, list[float]] = {}
+_done: dict[str, list[float]] = {}   # successful tries per address, last 24 hours
 _all: list[float] = []
 
 
@@ -40,6 +45,25 @@ def allow_try(ip: str, now: float | None = None) -> tuple[bool, int]:
     _all.append(now)
     _tries[ip] = recent
     return True, TRIES_PER_HOUR - len(recent)
+
+
+def daily_used(ip: str, now: float | None = None) -> bool:
+    """True when this address already had DAILY_SUCCESS_PER_IP successful free tries in the last 24 hours."""
+    now = time.time() if now is None else now
+    recent = [t for t in _done.get(ip, []) if now - t < 86400]
+    if recent:
+        _done[ip] = recent
+    else:
+        _done.pop(ip, None)
+    return len(recent) >= DAILY_SUCCESS_PER_IP
+
+
+def record_success(ip: str, now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    if len(_done) > 20000:
+        for k in [k for k, v in _done.items() if not v or now - v[-1] > 86400]:
+            _done.pop(k, None)
+    _done.setdefault(ip, []).append(now)
 
 
 def _csv_rows(data: bytes) -> list[list[str]]:

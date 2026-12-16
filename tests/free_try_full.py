@@ -22,4 +22,14 @@ r = free_try.preview("a.csv", csv_bytes(5000))
 check("exactly 5000 rows is not truncated", len(r["fullRows"]) == 5001 and r["fullTruncated"] is False)
 r = free_try.preview("a.csv", b"a,b\n")
 check("header only still errors", r.get("ok") is False)
+# one free try per person: server backstop
+t0 = 1_000_000.0
+check("new address is not used up", free_try.daily_used("1.1.1.1", t0) is False)
+for i in range(free_try.DAILY_SUCCESS_PER_IP - 1):
+    free_try.record_success("1.1.1.1", t0 + i)
+check("below the daily number is still allowed", free_try.daily_used("1.1.1.1", t0 + 10) is False)
+free_try.record_success("1.1.1.1", t0 + 11)
+check("at the daily number is refused", free_try.daily_used("1.1.1.1", t0 + 20) is True)
+check("another address is unaffected", free_try.daily_used("2.2.2.2", t0 + 20) is False)
+check("allowed again after 24 hours", free_try.daily_used("1.1.1.1", t0 + 86400 + 20) is False)
 sys.exit(1 if ok else 0)

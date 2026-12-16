@@ -1283,6 +1283,8 @@ async def public_free_try(request: Request, file: UploadFile = File(...)):
     data = await file.read(free_try.MAX_BYTES + 1)
     if len(data) > free_try.MAX_BYTES:
         return JSONResponse(status_code=413, content={"ok": False, "code": "too_big", "error": "The free try takes files up to 5 MB. Create a free account to use larger files."})
+    if free_try.daily_used(_client_ip(request)):
+        return JSONResponse(status_code=429, content={"ok": False, "code": "used", "error": "You have used your free try. Create a free account to keep going."})
     ok, left = free_try.allow_try(_client_ip(request))
     if not ok:
         return JSONResponse(status_code=429, content={"ok": False, "code": "limit", "error": f"That is {free_try.TRIES_PER_HOUR} free tries in the last hour. Create a free account to keep going, or try again later."})
@@ -1296,6 +1298,7 @@ async def public_free_try(request: Request, file: UploadFile = File(...)):
             return JSONResponse(status_code=500, content={"ok": False, "code": "error", "error": "This file could not be read. Try the original PDF or CSV."})
     if res.get("ok"):
         res["triesLeft"] = left
+        free_try.record_success(_client_ip(request))
     return res
 
 @app.post("/api/public/chat")
