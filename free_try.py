@@ -15,6 +15,7 @@ MAX_BYTES = 5 * 1024 * 1024
 MAX_PDF_PAGES = 10
 MAX_ROWS_COUNTED = 20000
 PREVIEW_ROWS = 20
+FREE_DOWNLOAD_ROWS = 5000   # rows returned for the free download, same as the free plan's rows per run
 TRIES_PER_HOUR = 5
 GLOBAL_TRIES_PER_HOUR = 400   # a ceiling for everyone together, in case the address header is faked
 
@@ -150,5 +151,7 @@ def preview(filename: str, data: bytes) -> dict:
     return {
         "ok": True, "kind": kind, "totalRows": len(rows) - 1, "cols": width,
         "rows": rows[: PREVIEW_ROWS + 1], "shown": min(PREVIEW_ROWS, len(rows) - 1),
+        # The page cleans these in the browser and offers them as a download. Header row plus up to FREE_DOWNLOAD_ROWS rows.
+        "fullRows": rows[: FREE_DOWNLOAD_ROWS + 1], "fullTruncated": (len(rows) - 1) > FREE_DOWNLOAD_ROWS,
         "problems": problems(rows), **extra,
     }
