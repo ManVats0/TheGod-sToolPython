@@ -1,0 +1,39 @@
+# When a pull request here is merged, add its "Update entry" to the website's What's new page
+# (src/updates.json in the Frontend repo). Needs a secret FRONTEND_PUSH_TOKEN: a GitHub token that can
+# push to ManVats0/TheGodstoolFrontend. Without the secret this does nothing.
+name: Add update entry to Frontend
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+jobs:
+  add:
+    if: github.event.pull_request.merged == true && !contains(github.event.pull_request.title, '[skip update]')
+    runs-on: ubuntu-latest
+    env:
+      HAS_TOKEN: ${{ secrets.FRONTEND_PUSH_TOKEN != '' }}
+    steps:
+      - name: Stop if no token
+        if: env.HAS_TOKEN != 'true'
+        run: echo "FRONTEND_PUSH_TOKEN is not set. Skipping." && exit 0
+      - uses: actions/checkout@v4
+        if: env.HAS_TOKEN == 'true'
+        with:
+          repository: ManVats0/TheGodstoolFrontend
+          ref: main
+          token: ${{ secrets.FRONTEND_PUSH_TOKEN }}
+      - name: Add the entry
+        if: env.HAS_TOKEN == 'true'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: node scripts/add-update.mjs "py-${{ github.event.pull_request.number }}" "${{ github.event.pull_request.merged_at }}"
+      - name: Commit it
+        if: env.HAS_TOKEN == 'true'
+        run: |
+          if git diff --quiet src/updates.json; then echo "No change"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add src/updates.json
+          git commit -m "What's new: add entry for backend PR #${{ github.event.pull_request.number }}"
+          git pull --rebase origin main
+          git push origin main
