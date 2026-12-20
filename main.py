@@ -1205,12 +1205,40 @@ async def create_connection(request: Request, body: dict):
 
 
 
+
+# Many PDFs at once is allowed, so one person's loop cannot keep the server busy for everyone: a cap per person per hour.
+PDF_READS_PER_HOUR = int(os.getenv("PDF_READS_PER_HOUR", "120"))
+_pdf_reads: dict = {}
+
+
+def _pdf_rate_limited(user_id: str, now: float | None = None) -> bool:
+    """True when this person already read PDF_READS_PER_HOUR PDFs in the last hour. Counts this read when it is allowed."""
+    import time as _t
+    now = _t.time() if now is None else now
+    if len(_pdf_reads) > 5000:
+        for k in [k for k, v in _pdf_reads.items() if not v or now - v[-1] > 3600]:
+            _pdf_reads.pop(k, None)
+    recent = [t for t in _pdf_reads.get(user_id, []) if now - t < 3600]
+    if len(recent) >= PDF_READS_PER_HOUR:
+        _pdf_reads[user_id] = recent
+        return True
+    recent.append(now)
+    _pdf_reads[user_id] = recent
+    return False
+
+
+def _pdf_rate_response():
+    return JSONResponse(status_code=429, content={
+        "error": f"You have read {PDF_READS_PER_HOUR} PDFs in the last hour, which is the limit. Wait a little and run the rest again."})
+
 # ── PDF bank statement -> checked table (paid plans; no AI is used, so nothing leaves this server) ─────────
 @app.post("/api/pdf/extract")
 async def pdf_extract(request: Request, file: UploadFile = File(...), date_order: str = Form(""), password: str = Form("")):
     ctx, err = await _auth(request)
     if err:
         return err
+    if _pdf_rate_limited(str(ctx.get("userId", ""))):
+        return _pdf_rate_response()
     data = await file.read()
     if len(data) > 15 * 1024 * 1024:
         return JSONResponse(status_code=413, content={"error": "PDF too large (max 15 MB)."})
@@ -1233,6 +1261,8 @@ async def pdf_tables(request: Request, file: UploadFile = File(...), password: s
     ctx, err = await _auth(request)
     if err:
         return err
+    if _pdf_rate_limited(str(ctx.get("userId", ""))):
+        return _pdf_rate_response()
     data = await file.read()
     if len(data) > 15 * 1024 * 1024:
         return JSONResponse(status_code=413, content={"error": "PDF too large (max 15 MB)."})
