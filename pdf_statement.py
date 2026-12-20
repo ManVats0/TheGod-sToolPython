@@ -184,17 +184,30 @@ class Col:
     rhi: float = 0.0
 
 
+_HEADER_WORDS = {"paid", "money", "out", "in", "value", "txn", "running", "closing", "inr", "rs", "no", "number", "amt", "type"}
+
+
+def _header_like(ln: list[W]) -> bool:
+    """A line next to the header line joins the header band only if it has header words in it. A line such as a bank's
+    phone number and page number, printed just above the column headings, must not."""
+    for w in ln:
+        t = re.sub(r"[^a-z]+", "", w.text.lower())
+        if _role_of(w.text) or t in _HEADER_WORDS:
+            return True
+    return False
+
+
 def _find_header(lines: list[list[W]]) -> tuple[list[Col], int, int] | None:
     """Returns (columns, first_line_index, last_line_index) of the header band, or None."""
     def plain(ln):  # a header line carries no date / amount tokens
         return not any(looks_like_date(w.text) or looks_like_amount(w.text) for w in ln)
 
     for i in range(len(lines)):
-        if not plain(lines[i]):
+        if not plain(lines[i]) or not _header_like(lines[i]):
             continue
         band = [i]
         for j in (i - 1, i + 1):
-            if 0 <= j < len(lines) and plain(lines[j]) and abs(
+            if 0 <= j < len(lines) and plain(lines[j]) and _header_like(lines[j]) and abs(
                     statistics.mean(w.top for w in lines[j]) - statistics.mean(w.top for w in lines[i])) <= 14:
                 band.append(j)
         band.sort()
@@ -253,6 +266,47 @@ def _refine_zones(cols: list[Col], body: list[list[W]], page_w: float) -> None:
             if edge > c.hi:
                 c.hi = edge
                 n.lo = edge
+
+
+def _refine_right_zones(cols: list[Col], body: list[list[W]], learned: dict[str, float] | None = None) -> dict[str, float] | None:
+    """Decide which number belongs to which number column from where the numbers are actually printed, not from where
+    the heading text sits. Numbers in a column line up on their right edge, but a short heading such as "Dr" can sit
+    well to the left of them. Used only when the printed right edges form exactly one group per number column;
+    otherwise the positions learned on an earlier page of the same statement are used, and if there are none the
+    heading-based zones stay as they were. Returns the positions it used, for the next page."""
+    nums = sorted((c for c in cols if c.role in _NUMERIC_ROLES), key=lambda c: c.x0)
+    if len(nums) < 2:
+        return None
+    xs = []
+    for ln in body:
+        for w in ln:
+            if looks_like_amount(w.text):
+                a = next((c for c in cols if c.lo <= w.xc < c.hi), None)
+                if a is not None and a.role in _NUMERIC_ROLES:
+                    xs.append(w.x1)
+    cent: list[float] | None = None
+    if len(xs) >= 6:
+        xs.sort()
+        groups: list[list[float]] = [[xs[0]]]
+        for x in xs[1:]:
+            if x - groups[-1][-1] > 8:
+                groups.append([x])
+            else:
+                groups[-1].append(x)
+        groups = [g for g in groups if len(g) >= 2]
+        if len(groups) == len(nums):
+            cent = [statistics.median(g) for g in groups]
+    if cent is None and learned and all(c.role in learned for c in nums):
+        cent = [learned[c.role] for c in nums]
+    if cent is None:
+        return None
+    for c in cols:
+        if c.role not in _NUMERIC_ROLES:
+            c.rlo = c.rhi = 0.0
+    for i, c in enumerate(nums):
+        c.rlo = 0.0 if i == 0 else (cent[i - 1] + cent[i]) / 2
+        c.rhi = 1e9 if i == len(nums) - 1 else (cent[i] + cent[i + 1]) / 2
+    return {c.role: cent[i] for i, c in enumerate(nums)}
 
 
 def _assign_line(cols: list[Col], ln: list[W]) -> dict[str, list[W]]:
@@ -337,6 +391,7 @@ def _reader_a(pages) -> tuple[list[Row], dict]:
     rows: list[Row] = []
     info = {"opening": None, "closing": None, "printed_totals": [], "header_found": False, "roles": []}
     cols: list[Col] | None = None
+    learned: dict[str, float] | None = None
     for pno, pw, ph, lines in pages:
         hdr = _find_header(lines)
         start = 0
@@ -352,6 +407,9 @@ def _reader_a(pages) -> tuple[list[Row], dict]:
         if not body:
             continue
         _refine_zones(cols, body, pw)
+        got = _refine_right_zones(cols, body, learned)
+        if got:
+            learned = got
         gaps = [body[i + 1][0].top - body[i][0].top for i in range(len(body) - 1)]
         pitch = statistics.median(gaps) if gaps else 12.0
         prev: Row | None = None
