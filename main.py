@@ -2267,6 +2267,66 @@ def _ai_private_mode() -> bool:
         return False  # this workspace opted in
     return True
 
+# ── AI cost log: how many tokens each AI feature uses, per day. Only counts and model names are stored, never
+# prompts, instructions or data. Prices are not hard coded: set AI_PRICE_IN_PER_M and AI_PRICE_OUT_PER_M (US dollars
+# per million tokens, from the AI provider's price list) to see dollars in /api/admin/ai-usage.
+_AI_USAGE_MEM: dict = {}
+
+
+def _log_ai_usage(feature: str, message) -> None:
+    """Best effort and silent: a logging problem must never break an AI action."""
+    try:
+        u = getattr(message, "usage", None)
+        tin, tout = int(getattr(u, "input_tokens", 0) or 0), int(getattr(u, "output_tokens", 0) or 0)
+        model = str(getattr(message, "model", "") or "unknown")
+        day = datetime.utcnow().strftime("%Y-%m-%d")
+        k = (day, feature, model)
+        m = _AI_USAGE_MEM.setdefault(k, {"calls": 0, "in": 0, "out": 0})
+        m["calls"] += 1; m["in"] += tin; m["out"] += tout
+        if mongo_db is not None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            loop.create_task(mongo_db.ai_usage_daily.update_one(
+                {"day": day, "feature": feature, "model": model},
+                {"$inc": {"calls": 1, "inputTokens": tin, "outputTokens": tout}}, upsert=True))
+    except Exception:
+        pass
+
+
+@app.get("/api/admin/ai-usage")
+async def admin_ai_usage(request: Request, days: int = 14):
+    """For the founder only: AI calls and tokens per day and feature, with dollars when prices are set."""
+    payload = verify_jwt_token(request.headers.get("Authorization", ""))
+    if not payload or (payload.get("email") or "").strip().lower() not in _admin_emails():
+        return Response(status_code=403)
+    if mongo_db is None:
+        return JSONResponse(status_code=503, content={"error": "MongoDB not configured"})
+    days = max(1, min(int(days), 90))
+    since = (datetime.utcnow() - timedelta(days=days)).strftime("%Y-%m-%d")
+    rows = await mongo_db.ai_usage_daily.find({"day": {"$gte": since}}).sort("day", -1).to_list(length=2000)
+    try:
+        pin = float(os.getenv("AI_PRICE_IN_PER_M", "")); pout = float(os.getenv("AI_PRICE_OUT_PER_M", ""))
+    except ValueError:
+        pin = pout = None
+    by_feature: dict = {}
+    for r in rows:
+        f = by_feature.setdefault(r["feature"], {"calls": 0, "inputTokens": 0, "outputTokens": 0})
+        f["calls"] += int(r.get("calls", 0)); f["inputTokens"] += int(r.get("inputTokens", 0)); f["outputTokens"] += int(r.get("outputTokens", 0))
+    for f in by_feature.values():
+        f["avgTokensPerCall"] = round((f["inputTokens"] + f["outputTokens"]) / f["calls"], 1) if f["calls"] else 0
+        if pin is not None:
+            f["estimatedUsd"] = round(f["inputTokens"] / 1e6 * pin + f["outputTokens"] / 1e6 * pout, 4)
+            f["estimatedUsdPerCall"] = round(f["estimatedUsd"] / f["calls"], 5) if f["calls"] else 0
+    return {"days": days, "pricesSet": pin is not None,
+            "note": None if pin is not None else "Set AI_PRICE_IN_PER_M and AI_PRICE_OUT_PER_M to see dollars.",
+            "byFeature": by_feature,
+            "daily": [{"day": r["day"], "feature": r["feature"], "model": r["model"], "calls": r.get("calls", 0),
+                       "inputTokens": r.get("inputTokens", 0), "outputTokens": r.get("outputTokens", 0)} for r in rows]}
+
+
+
 
 async def _org_shares_samples(org_id) -> bool:
     try:
@@ -2511,6 +2571,7 @@ Rules:
 Reply with ONLY the Python code, nothing else, no markdown, no backticks."""
             }]
         )
+        _log_ai_usage('_apply_ai_custom_rule', message)
         code = message.content[0].text.strip()
         code = code.replace("```python", "").replace("```", "").strip()
         return _run_ai_code(code, df), None
@@ -6341,6 +6402,7 @@ Rules:
 Reply with ONLY the Python code, nothing else, no markdown, no backticks."""
                     }]
                 )
+                _log_ai_usage('clean_data', message)
                 code = message.content[0].text.strip()
                 code = code.replace("```python", "").replace("```", "").strip()
                 df = _run_ai_code(code, df)
@@ -7974,6 +8036,7 @@ Rules:
 Reply with ONLY the Python code, nothing else, no markdown, no backticks."""
             }]
         )
+        _log_ai_usage('ai_custom_clean_route', message)
         code = message.content[0].text.strip()
         code = code.replace("```python", "").replace("```", "").strip()
 
@@ -8027,6 +8090,7 @@ async def ai_clean_route(request: Request, body: dict):
                     "content": f"Instructions: {instructions}\n\nCSV sample:\n{csv_preview}"
                 }]
             )
+            _log_ai_usage('ai_clean_route', message)
             text = message.content[0].text.strip()
             return {"success": True, "steps": [], "explanation": text}
         message = client.messages.create(
@@ -8047,6 +8111,7 @@ Reply ONLY with valid JSON, no markdown, no extra text:
 Available steps: remove_duplicates, fill_missing, standardize_text, cap_outliers, remove_empty_rows, fix_dates"""
             }]
         )
+        _log_ai_usage('ai_clean_route', message)
         text = message.content[0].text.strip()
         result = json.loads(text)
         return {"success": True, "steps": result.get("steps", []), "explanation": result.get("explanation", "")}
