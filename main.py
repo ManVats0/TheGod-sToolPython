@@ -5602,8 +5602,17 @@ async def analyze(
             client_mg = AsyncIOMotorClient(mongo_uri_val, serverSelectionTimeoutMS=8000)
             db_mg = client_mg[mongo_db_val]
             coll_mg = db_mg[mongo_coll_val]
-            cursor_mg = coll_mg.find({}, {"_id": 0}, limit=10000)
-            docs_mg = await cursor_mg.to_list(length=10000)
+            # Same reading rule as the pipeline engine and the SQL sources: stream up to 500,000 documents, and
+            # remember the real size so the result can say when it only covers the start of the collection.
+            try:
+                analyze_total_rows = int(await coll_mg.estimated_document_count())
+            except Exception:
+                pass
+            docs_mg = []
+            async for _doc in coll_mg.find({}, {"_id": 0}).batch_size(2000):
+                docs_mg.append(_doc)
+                if len(docs_mg) >= 500000:
+                    break
             client_mg.close()
             if not docs_mg:
                 return {"error": f"Collection '{mongo_coll_val}' is empty"}
@@ -10041,7 +10050,7 @@ async def aws_fetch_table(body: dict):
             # Serialize any nested structures
             for col in df.columns:
                 if df[col].apply(lambda x: isinstance(x, (dict, list))).any():
-                    df[col] = df[col].apply(lambda x: json.dumps(x) if isinstance(x, (dict, list)) else x)
+                    df[col] = df[col].apply(lambda x: json.dumps(x, default=str) if isinstance(x, (dict, list)) else x)
         except Exception as e:
             return {"error": str(e)}
 
