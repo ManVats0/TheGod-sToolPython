@@ -1,6 +1,9 @@
 # Website support chat (backend part)
 
-`POST /api/public/chat` takes `{"messages":[{"role":"user","content":"..."}]}` and answers from the website text only.
+`POST /api/public/chat` takes `{"messages":[{"role":"user","content":"..."}],"context":"app"}` and answers from the website text and the in-app help only.
+`context` is `"app"` when the person is signed in (the widget also runs inside the app now), anything else means the public site. It only changes
+which pages the assistant may name and where a person who needs a human is sent: `/contact` when signed out, `/feedback` (Feedback / Support) when signed in.
+When the assistant is not sure it ends its reply with `[[NO_ANSWER]]`; the server removes that and adds the link line. Error messages carry the same link.
 Code: `site_chat.py`. Nothing is stored; the conversation lives in the visitor's browser.
 
 How it knows the website: the frontend build writes `knowledge.txt` (all public page text). This service downloads it from
