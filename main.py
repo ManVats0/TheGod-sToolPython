@@ -19,6 +19,7 @@ from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
 import pandas as pd
+import insights
 import io, os, uuid, numpy as np
 import smtplib
 import hashlib
@@ -2080,11 +2081,14 @@ async def set_pipeline_status(request: Request, pipeline_id: str, body: dict):
 async def log_pipeline_run(user_id: str, pipeline_id: str, status: str, rows_in: int,
                             rows_out: int, duration_ms: int, steps: list,
                             triggered_by: str = "manual", error: str | None = None,
-                            correlation_id: str | None = None):
+                            correlation_id: str | None = None,
+                            stats: dict | None = None, report: dict | None = None):
     if mongo_db is None:
         return
     try:
         await mongo_db.runs.insert_one({
+            "stats": stats,         # per column counts and totals of the result, never rows
+            "report": report,
             "ts": datetime.now(),
             "pipelineId": pipeline_id,
             "userId": user_id,
@@ -2627,21 +2631,24 @@ async def _apply_transformations(df: pd.DataFrame, transformations: list) -> tup
     ai_clean_on = "ai_clean" in types_present
 
     if "remove_duplicates" in types_present or ai_clean_on:
+        _n0 = len(df)
         df = df.drop_duplicates()
-        steps_log.append({"name": "remove_duplicates", "status": "success"})
+        steps_log.append({"name": "remove_duplicates", "status": "success", "rowsRemoved": _n0 - len(df)})
     if "remove_empty_rows" in types_present or ai_clean_on:
+        _n0 = len(df)
         df = df.dropna(how="all")
-        steps_log.append({"name": "remove_empty_rows", "status": "success"})
+        steps_log.append({"name": "remove_empty_rows", "status": "success", "rowsRemoved": _n0 - len(df)})
     if "standardize_text" in types_present or ai_clean_on:
         for col in df.select_dtypes(include="object").columns:
             df[col] = df[col].astype(str).str.lower().str.strip()
         steps_log.append({"name": "standardize_text", "status": "success"})
     if "fill_missing" in types_present or ai_clean_on:
+        _e0 = int(df.isnull().sum().sum())
         for col in df.select_dtypes(include=[np.number]).columns:
             df[col] = df[col].fillna(df[col].median())
         for col in df.select_dtypes(include="object").columns:
             df[col] = df[col].fillna(df[col].mode()[0] if not df[col].mode().empty else "unknown")
-        steps_log.append({"name": "fill_missing", "status": "success"})
+        steps_log.append({"name": "fill_missing", "status": "success", "cellsFilled": _e0 - int(df.isnull().sum().sum())})
     if "cap_outliers" in types_present:
         for col in df.select_dtypes(include=[np.number]).columns:
             col_data = df[col].dropna()
@@ -2673,13 +2680,17 @@ async def _apply_transformations(df: pd.DataFrame, transformations: list) -> tup
         if not isinstance(t, dict):
             continue
         if t.get("type") == "sql_custom":
+            _n0 = len(df)
             df, err = await _apply_sql_custom_step(df, t.get("sql", ""))
             steps_log.append({"name": t.get("label", "SQL Query"),
-                            "status": "failed" if err else "success", "message": err})
+                            "status": "failed" if err else "success", "message": err,
+                            "rowsBefore": _n0, "rowsAfter": len(df)})
         elif t.get("type") == "ai_custom":
+            _n0 = len(df)
             df, err = await _apply_ai_custom_rule(df, t.get("instruction", ""))
             steps_log.append({"name": t.get("label", "AI Custom Rule"),
-                            "status": "failed" if err else "success", "message": err})
+                            "status": "failed" if err else "success", "message": err,
+                            "rowsBefore": _n0, "rowsAfter": len(df)})
 
     known_types = {
         "remove_duplicates", "remove_empty_rows", "standardize_text",
@@ -3279,6 +3290,36 @@ async def _write_destination_df(conn_type: str, cfg: dict, creds: dict, df: pd.D
     raise RuntimeError(f"Destination type '{conn_type}' is not supported for server runs.")
 
 
+async def _pipeline_report(pipeline_id: str, before_snap, df_after, transform_steps: list):
+    """(report, after_snapshot) for one run: what changed, step by step, and how this run differs from earlier ones.
+    Never raises: a problem here must not fail a run that otherwise worked."""
+    try:
+        if before_snap is None:
+            return None, None
+        after_snap = insights.snapshot(df_after)
+        history = []
+        if mongo_db is not None:
+            docs = await mongo_db.runs.find({"pipelineId": pipeline_id, "status": "success", "stats": {"$ne": None}}) \
+                .sort("ts", -1).limit(8).to_list(length=8)
+            history = [d.get("stats") for d in docs if d.get("stats")]
+        steps = []
+        for t in transform_steps:
+            row = {"name": t.get("name"), "status": t.get("status")}
+            for k in ("rowsRemoved", "cellsFilled", "rowsBefore", "rowsAfter"):
+                if t.get(k) is not None:
+                    row[k] = t[k]
+            steps.append(row)
+        return {
+            "receipt": insights.receipt(before_snap, after_snap),
+            "steps": steps,
+            "notes": insights.compare_runs(after_snap, history),
+            "earlier_runs": len(history),
+        }, after_snap
+    except Exception as e:
+        print(f"⚠ pipeline report failed: {e}")
+        return None, None
+
+
 async def _run_pipeline(pipeline: dict, triggered_by: str = "manual") -> dict:
     _ai_share_var.set(await _org_shares_samples(pipeline.get("orgId")))
     _agent_org_var.set(str(pipeline.get("orgId") or ""))
@@ -3307,6 +3348,7 @@ async def _run_pipeline(pipeline: dict, triggered_by: str = "manual") -> dict:
 
         df = await _fetch_source_df(source_type, cfg, creds)
         rows_in = len(df)
+        _before_snap = _safe_snapshot(df)
 
         steps_log.append({"name": "fetch_source", "status": "success"})
 
@@ -3319,6 +3361,7 @@ async def _run_pipeline(pipeline: dict, triggered_by: str = "manual") -> dict:
             raise RuntimeError(f"The step \"{_bad.get('name')}\" failed, so nothing was written. {_bad.get('message') or ''}".strip())
 
         rows_out = len(df)
+        _run_report, _after_snap = await _pipeline_report(pipeline_id, _before_snap, df, transform_steps)
         dest_conn_id = pipeline.get("destinationConnectionId")
         dest_mode = pipeline.get("destinationMode", "replace")
         result_info: dict = {}
@@ -3352,7 +3395,8 @@ async def _run_pipeline(pipeline: dict, triggered_by: str = "manual") -> dict:
             {"$set": {"lastRun": datetime.now()}, "$inc": {"runCount": 1}},
         )
         await log_pipeline_run(user_id, pipeline_id, "success", rows_in, rows_out,
-                                duration_ms, steps_log, triggered_by, correlation_id=correlation_id)
+                                duration_ms, steps_log, triggered_by, correlation_id=correlation_id,
+                                stats=_after_snap, report=_run_report)
         await log_audit(
             user_id, "pipeline.executed", "pipeline", pipeline_id,
             metadata={"triggeredBy": triggered_by, "rowsIn": rows_in, "rowsOut": rows_out,
@@ -3363,7 +3407,7 @@ async def _run_pipeline(pipeline: dict, triggered_by: str = "manual") -> dict:
             actor_type="user" if triggered_by == "manual" else "scheduler",
         )
         return {"status": "success", "rowsIn": rows_in, "rowsOut": rows_out,
-                "durationMs": duration_ms, **result_info}
+                "durationMs": duration_ms, "report": _run_report, **result_info}
 
     except Exception as e:
         duration_ms = int((time.time() - start) * 1000)
@@ -6262,6 +6306,32 @@ async def preview_transform(
         "showing": len(preview),
     }
 
+def _safe_snapshot(df):
+    """Numbers about a table, or None. A failure here must never stop a clean or a pipeline run."""
+    try:
+        return insights.snapshot(df)
+    except Exception as e:
+        print(f"⚠ snapshot failed: {e}")
+        return None
+
+
+def _clean_report(before_snap, df_after, plan: str):
+    """{receipt, insights|None, insights_locked}. The receipt is free for everyone; the insights are for paid plans."""
+    try:
+        if before_snap is None:
+            return None
+        after_snap = insights.snapshot(df_after)
+        paid = _is_paid(plan)
+        return {
+            "receipt": insights.receipt(before_snap, after_snap),
+            "insights": insights.insights(df_after) if paid else None,
+            "insights_locked": not paid,
+        }
+    except Exception as e:
+        print(f"⚠ clean report failed: {e}")
+        return None
+
+
 @app.post("/api/clean-data")
 async def clean_data(
     request: Request,
@@ -6282,8 +6352,10 @@ async def clean_data(
     contents = await file.read()
     df = pd.read_csv(io.BytesIO(contents))
     # Free workspaces (and anyone not logged in) clean the first rows only; paid plans are never capped.
-    df, _row_cap = _cap_rows(df, await _plan_from_request(request))
+    _plan = await _plan_from_request(request)
+    df, _row_cap = _cap_rows(df, _plan)
     original_shape = list(df.shape)
+    _before_snap = _safe_snapshot(df)
 
     if remove_duplicates == "true":
         df = df.drop_duplicates()
@@ -6430,9 +6502,12 @@ Reply with ONLY the Python code, nothing else, no markdown, no backticks."""
 
     preview_data = df.head(500).fillna("").to_dict("records")
     preview_columns = list(df.columns)
+    # "What changed" card. Appending onto an older file mixes two tables, so no before/after is claimed there.
+    _report = None if (write_mode == "append" and destination_file) else _clean_report(_before_snap, df, _plan)
 
     return {
         "row_limit": _row_cap,
+        "report": _report,
         "original_shape": original_shape,
         "cleaned_shape": list(df.shape),
         "download_url": f"/api/download/{filename}",
