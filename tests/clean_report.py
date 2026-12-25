@@ -41,6 +41,7 @@ async def run():
     rp = j['report']; rc = rp['receipt']
     rec('receipt: 1 duplicate and 1 empty row removed (2 rows)', rc['rows_removed'] == 2 and rc['rows_before'] == n + 2 and rc['rows_after'] == n, rc)
     rec('receipt matches the shape the old fields give', rc['rows_after'] == j['cleaned_shape'][0] and rc['rows_before'] == j['original_shape'][0])
+    pro_report_items = (rp.get('insights') or {}).get('items') or []
     rec('pro: insights unlocked with items', rp['insights_locked'] is False and rp['insights'] and len(rp['insights']['items']) >= 4, rp['insights'])
     k = {i['kind']: i for i in rp['insights']['items']}
     import pandas as pd
@@ -53,6 +54,14 @@ async def run():
     j = r.json(); rp = j.get('report') or {}
     rec('free: receipt yes, insights locked (no numbers leak)', r.status_code == 200 and rp.get('receipt') and rp.get('insights') is None and rp.get('insights_locked') is True, rp)
 
+    tz = rp.get('insights_teaser') or []
+    rec('free: teaser lists kinds of facts found, titles only', len(tz) >= 4 and all(set(x) == {'kind', 'title'} for x in tz), tz)
+    pro_items = pro_report_items
+    leaks = [str(v) for it in pro_items for k, v in it.items() if k in ('sum', 'mean', 'min', 'max', 'share_percent') and v is not None]
+    _rp = r.json().get('report') or {}
+    rep_text = json.dumps({k: _rp.get(k) for k in ('insights', 'insights_teaser')})  # the receipt is free by design
+    hits = [l for l in leaks if l in rep_text]
+    rec('free: response holds none of the paid numbers', not hits, hits)
     r = await c.post('/api/clean-data', data=OPTS, files={'file': ('o.csv', CSV, 'text/csv')})
     rp = r.json().get('report') or {}
     rec('signed out: receipt yes, insights locked', r.status_code == 200 and rp.get('receipt') and rp.get('insights_locked') is True, r.text[:200])
