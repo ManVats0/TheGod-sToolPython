@@ -6322,10 +6322,14 @@ def _clean_report(before_snap, df_after, plan: str):
             return None
         after_snap = insights.snapshot(df_after)
         paid = _is_paid(plan)
+        found = insights.insights(df_after)
+        # Free and signed-out people see only what kinds of facts were found (a title), never a number or a value.
+        teaser = [] if paid else [{"kind": i.get("kind"), "title": i.get("title")} for i in (found.get("items") or [])]
         return {
             "receipt": insights.receipt(before_snap, after_snap),
-            "insights": insights.insights(df_after) if paid else None,
+            "insights": found if paid else None,
             "insights_locked": not paid,
+            "insights_teaser": teaser,
         }
     except Exception as e:
         print(f"⚠ clean report failed: {e}")
