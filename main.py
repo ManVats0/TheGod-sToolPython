@@ -20,6 +20,8 @@ from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
 import pandas as pd
 import insights
+import keyring
+import auditchain
 import io, os, uuid, numpy as np
 import smtplib
 import hashlib
@@ -59,6 +61,7 @@ mongo_db = mongo_client["test"] if mongo_client else None
 
 CRED_ENCRYPTION_KEY = os.getenv("CRED_ENCRYPTION_KEY", "")
 _fernet = Fernet(CRED_ENCRYPTION_KEY.encode()) if CRED_ENCRYPTION_KEY else None
+keyring.init(lambda: mongo_db, CRED_ENCRYPTION_KEY)
 
 def encrypt_credentials(data: dict) -> str:
     if not _fernet:
@@ -1193,7 +1196,7 @@ async def create_connection(request: Request, body: dict):
         "name": name,
         "type": conn_type,
         "config": config,
-        "credentialsEncrypted": encrypt_credentials(credentials) if credentials else "",
+        "credentialsEncrypted": await keyring.encrypt_for_org(ctx["orgId"], credentials) if credentials else "",
         "status": "active",
         "createdAt": datetime.now(),
         "updatedAt": datetime.now(),
@@ -1412,7 +1415,7 @@ async def create_google_sheets_connection(request: Request, body: dict):
         "name": sheet_name, "type": "sheets",
         "config": {"sheetId": sheet_id, "sheetName": sheet_name, "tab": tab,
                    "googleEmail": tokens.get("email", "")},
-        "credentialsEncrypted": encrypt_credentials({"refresh_token": refresh_token}),
+        "credentialsEncrypted": await keyring.encrypt_for_org(ctx["orgId"], {"refresh_token": refresh_token}),
         "status": "active", "createdAt": now, "updatedAt": now,
     }
     result = await mongo_db.connections.insert_one(doc)
@@ -1450,7 +1453,7 @@ async def reauth_google_connection(request: Request, connection_id: str, body: d
         return JSONResponse(status_code=400, content={"error": f"This Google account cannot open that Sheet: {e}"})
     await mongo_db.connections.update_one(
         {"_id": oid},
-        {"$set": {"credentialsEncrypted": encrypt_credentials({"refresh_token": refresh_token}),
+        {"$set": {"credentialsEncrypted": await keyring.encrypt_for_org(ctx["orgId"], {"refresh_token": refresh_token}),
                   "status": "active", "config.googleEmail": tokens.get("email", ""),
                   "updatedAt": datetime.now()}},
     )
@@ -1655,7 +1658,7 @@ async def get_decrypted_connection(connection_id: str, org_id, legacy_user_id: s
     creds = {}
     if doc.get("credentialsEncrypted"):
         try:
-            creds = decrypt_credentials(doc["credentialsEncrypted"])
+            creds = await keyring.decrypt_for_org(doc.get("orgId"), doc["credentialsEncrypted"])
         except Exception as e:
             print(f"Credential decryption failed for connection {connection_id}: {e}")
             return None
@@ -1888,7 +1891,7 @@ async def _retention_sweep():
                 creds = {}
                 if conn_doc.get("credentialsEncrypted"):
                     try:
-                        creds = decrypt_credentials(conn_doc["credentialsEncrypted"])
+                        creds = await keyring.decrypt_for_org(conn_doc.get("orgId"), conn_doc["credentialsEncrypted"])
                     except Exception as e:
                         print(f"Retention sweep: credential decryption failed for {connection_id}: {e}")
                         continue
@@ -4671,6 +4674,8 @@ async def _on_startup_pipeline_engine():
     await _ensure_pipeline_indexes()
     await _ensure_lock_indexes()
     await _ensure_audit_indexes()
+    await auditchain.ensure_indexes(mongo_db)
+    await keyring.ensure_indexes()
     await _ensure_org_indexes()
     await _ensure_otp_indexes()
     asyncio.create_task(_scheduler_loop())
@@ -4707,6 +4712,7 @@ AUDIT_ACTION_CATEGORY = {
         "org.workspace_switched": "security",
         "org.settings_updated": "security",
         "connection.access_updated": "connection",
+    "org.key_rotated": "security",
 }
 
 def _diff_dict(old: dict, new: dict, ignore: set = frozenset()) -> dict | None:
@@ -4728,7 +4734,7 @@ async def log_audit(user_id: str, action: str, resource_type: str, resource_id: 
     if mongo_db is None:
         return
     try:
-        await mongo_db.audit_logs.insert_one({
+        await auditchain.write(mongo_db, {
             "userId": user_id,
             "orgId": await _org_id_for_user(user_id),
             "actorId": user_id,
@@ -4792,6 +4798,48 @@ async def list_audit_logs(
     cursor = mongo_db.audit_logs.find(query).sort("createdAt", -1).limit(capped)
     docs = await cursor.to_list(length=capped)
     return [serialize_doc(d) for d in docs]
+
+
+@app.get("/api/audit-logs/verify")
+async def verify_audit_log(request: Request, anchor_seq: int | None = None, anchor_hash: str = ""):
+    """Checks that no entry of this workspace's audit log was changed or removed. Needs audit.view.
+    Pass anchor_seq and anchor_hash (a checkpoint you saved earlier) to also catch entries cut off the end."""
+    ctx, err = await _auth(request, "audit.view")
+    if err:
+        return err
+    out = await auditchain.verify(mongo_db, ctx["orgId"], anchor_seq=anchor_seq, anchor_hash=anchor_hash or None)
+    return out
+
+
+@app.get("/api/org/keys")
+async def org_key_status(request: Request):
+    """Which key locks this workspace's saved logins, and how many are on it. Needs connection.revealCredentials."""
+    ctx, err = await _auth(request, "connection.revealCredentials")
+    if err:
+        return err
+    return await keyring.status(ctx["orgId"])
+
+
+@app.post("/api/org/keys/rotate")
+async def org_key_rotate(request: Request, body: dict | None = None):
+    """Owner only. Makes a new workspace key and re-locks every saved login with it. Needs confirm: true."""
+    ctx, err = await _auth(request)
+    if err:
+        return err
+    if ctx["roleKey"] != "owner":
+        return JSONResponse(status_code=403, content={"error": "Only the workspace owner can rotate the key."})
+    if not (body or {}).get("confirm"):
+        return JSONResponse(status_code=400, content={"error": "Send confirm: true to rotate the key."})
+    try:
+        out = await keyring.rotate(ctx["orgId"])
+    except Exception as e:
+        print(f"Key rotation failed: {e}")
+        return JSONResponse(status_code=500, content={"error": "The key could not be rotated. Nothing was lost; try again."})
+    await log_audit(ctx["userId"], "org.key_rotated", "organization", str(ctx["orgId"]),
+                    metadata={"newVersion": out["newVersion"], "reLocked": out["reLocked"],
+                              "failed": len(out["failed"]), "oldKeysDestroyed": out["oldKeysDestroyed"]},
+                    severity="warning")
+    return out
 
 
 @app.get("/api/audit-logs/export")
