@@ -69,9 +69,15 @@ async def write(db, doc: dict) -> None:
     if org is None:
         await db.audit_logs.insert_one(doc)
         return
-    for attempt in range(40):
-        last = await db.audit_logs.find_one({"orgId": org, "seq": {"$exists": True}}, sort=[("seq", -1)],
-                                            projection={"seq": 1, "hash": 1})
+    for attempt in range(60):
+        last = None
+        if attempt == 0:
+            # Fast path: the checkpoint record holds the newest position, so no search through the log is needed.
+            last = await db.audit_heads.find_one({"_id": str(org)})
+        if not last:
+            # Slow, authoritative path: used for the first entry, for old workspaces, and after any clash.
+            last = await db.audit_logs.find_one({"orgId": org, "seq": {"$exists": True}}, sort=[("seq", -1)],
+                                                projection={"seq": 1, "hash": 1})
         seq = (last["seq"] + 1) if last else 1
         prev = last["hash"] if last else GENESIS
         d = dict(doc)
@@ -80,7 +86,7 @@ async def write(db, doc: dict) -> None:
         try:
             await db.audit_chain_claims.insert_one({"_id": f"{org}:{seq}", "orgId": org, "seq": seq})
         except DuplicateKeyError:
-            await asyncio.sleep(random.random() * 0.02 * (attempt + 1))
+            await asyncio.sleep(random.random() * min(0.5, 0.005 * (2 ** min(attempt, 7))))
             continue
         try:
             await db.audit_logs.insert_one(d)
@@ -107,38 +113,37 @@ async def verify(db, org, limit: int = 200000, anchor_seq: int | None = None, an
             problems.append({"seq": seq, "problem": why})
 
     checked, prev_seq, prev_hash, first_seq = 0, None, None, None
-    cursor_seq, partial = 0, False
+    partial = False
     anchor_ok = None
-    while True:
-        batch = await db.audit_logs.find({"orgId": org, "seq": {"$gt": cursor_seq}}).sort("seq", 1).limit(2000).to_list(length=2000)
-        if not batch:
-            break
-        for d in batch:
-            seq = d["seq"]
-            if first_seq is None:
-                first_seq = seq
-                if seq != 1:
-                    bad(1, f"entries 1 to {seq - 1} are missing")
-                elif d.get("prevHash") != GENESIS:
-                    bad(seq, "the first entry does not start the chain")
-            elif seq != prev_seq + 1:
-                bad(prev_seq + 1, f"{seq - prev_seq - 1} entr{'y is' if seq - prev_seq - 1 == 1 else 'ies are'} missing")
-            if prev_hash is not None and d.get("prevHash") != prev_hash and seq == prev_seq + 1:
-                bad(seq, "does not follow the entry before it")
-            try:
-                if hash_of(d, seq, d.get("prevHash")) != d.get("hash"):
-                    bad(seq, "this entry was changed after it was written")
-            except Exception:
-                bad(seq, "this entry cannot be read")
-            if anchor_seq is not None and seq == anchor_seq:
-                anchor_ok = (d.get("hash") == anchor_hash)
-            prev_seq, prev_hash = seq, d.get("hash")
-            checked += 1
-            cursor_seq = seq
-            if checked >= limit:
-                partial = True
-                break
-        if partial:
+    unprotected = 0
+    # One pass over one sorted cursor. Entries without a position (written before this feature) come first and are only counted.
+    async for d in db.audit_logs.find({"orgId": org}).sort("seq", 1).batch_size(2000):
+        seq = d.get("seq")
+        if seq is None:
+            unprotected += 1
+            continue
+        if first_seq is None:
+            first_seq = seq
+            if seq != 1:
+                bad(1, f"entries 1 to {seq - 1} are missing")
+            elif d.get("prevHash") != GENESIS:
+                bad(seq, "the first entry does not start the chain")
+        elif seq != prev_seq + 1:
+            gap = seq - prev_seq - 1
+            bad(prev_seq + 1, f"{gap} entr{'y is' if gap == 1 else 'ies are'} missing" if gap > 0 else "a position is used twice")
+        if prev_hash is not None and d.get("prevHash") != prev_hash and seq == prev_seq + 1:
+            bad(seq, "does not follow the entry before it")
+        try:
+            if hash_of(d, seq, d.get("prevHash")) != d.get("hash"):
+                bad(seq, "this entry was changed after it was written")
+        except Exception:
+            bad(seq, "this entry cannot be read")
+        if anchor_seq is not None and seq == anchor_seq:
+            anchor_ok = (d.get("hash") == anchor_hash)
+        prev_seq, prev_hash = seq, d.get("hash")
+        checked += 1
+        if checked >= limit:
+            partial = True
             break
     head = await db.audit_heads.find_one({"_id": str(org)})
     if not partial and head and (prev_seq is None or head["seq"] > prev_seq or (head["seq"] == prev_seq and head.get("hash") != prev_hash)):
@@ -147,7 +152,8 @@ async def verify(db, org, limit: int = 200000, anchor_seq: int | None = None, an
         bad(anchor_seq, "your checkpoint entry is missing")
     elif anchor_ok is False:
         bad(anchor_seq, "does not match your checkpoint: this entry was changed")
-    unprotected = await db.audit_logs.count_documents({"orgId": org, "seq": {"$exists": False}})
+    if partial:
+        unprotected = await db.audit_logs.count_documents({"orgId": org, "seq": {"$exists": False}})
     return {
         "ok": not problems, "checked": checked, "partial": partial, "problems": problems,
         "unprotectedEarlier": unprotected,
