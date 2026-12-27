@@ -1658,7 +1658,7 @@ async def get_decrypted_connection(connection_id: str, org_id, legacy_user_id: s
     creds = {}
     if doc.get("credentialsEncrypted"):
         try:
-            creds = await keyring.decrypt_for_org(doc.get("orgId"), doc["credentialsEncrypted"])
+            creds = await keyring.decrypt_for_org(doc.get("orgId"), doc["credentialsEncrypted"], expected_org=org_id)
         except Exception as e:
             print(f"Credential decryption failed for connection {connection_id}: {e}")
             return None
@@ -1891,7 +1891,7 @@ async def _retention_sweep():
                 creds = {}
                 if conn_doc.get("credentialsEncrypted"):
                     try:
-                        creds = await keyring.decrypt_for_org(conn_doc.get("orgId"), conn_doc["credentialsEncrypted"])
+                        creds = await keyring.decrypt_for_org(conn_doc.get("orgId"), conn_doc["credentialsEncrypted"], expected_org=conn_doc.get("orgId"))  # system job: acts for the record's own workspace
                     except Exception as e:
                         print(f"Retention sweep: credential decryption failed for {connection_id}: {e}")
                         continue
@@ -3581,6 +3581,7 @@ async def _scheduler_loop():
                             asyncio.create_task(_run_scheduled_pipeline(pipeline, pid))
 
                 asyncio.create_task(_retention_sweep())
+                asyncio.create_task(_checkpoint_sweep())
         except Exception as e:
             print(f"Scheduler loop error: {e}")
         await asyncio.sleep(_SCHEDULER_POLL_SECONDS)
@@ -4713,6 +4714,10 @@ AUDIT_ACTION_CATEGORY = {
         "org.settings_updated": "security",
         "connection.access_updated": "connection",
     "org.key_rotated": "security",
+    "org.key_change_requested": "security",
+    "org.key_change_approved": "security",
+    "org.key_approval_setting": "security",
+    "org.checkpoint_email_setting": "security",
 }
 
 def _diff_dict(old: dict, new: dict, ignore: set = frozenset()) -> dict | None:
@@ -4817,7 +4822,12 @@ async def org_key_status(request: Request):
     ctx, err = await _auth(request, "connection.revealCredentials")
     if err:
         return err
-    return await keyring.status(ctx["orgId"])
+    out = await keyring.status(ctx["orgId"])
+    out["twoPersonRequired"] = await _two_person_required(ctx["orgId"])
+    out["waitingRequests"] = [
+        {"requestId": str(r["_id"]), "kind": r["kind"], "requestedBy": str(r["requestedBy"]), "expiresAt": r["expiresAt"].isoformat()}
+        async for r in mongo_db.key_change_requests.find({"orgId": ctx["orgId"], "status": "pending", "expiresAt": {"$gt": datetime.now()}})]
+    return out
 
 
 @app.post("/api/org/keys/rotate")
@@ -4830,16 +4840,173 @@ async def org_key_rotate(request: Request, body: dict | None = None):
         return JSONResponse(status_code=403, content={"error": "Only the workspace owner can rotate the key."})
     if not (body or {}).get("confirm"):
         return JSONResponse(status_code=400, content={"error": "Send confirm: true to rotate the key."})
+    if await _two_person_required(ctx["orgId"]):
+        return JSONResponse(status_code=202, content=await _make_request(ctx, "rotate"))
+    return await _do_rotate(ctx)
+
+
+# ── Key change approval (two people) and signed-off checkpoints ───────────────
+_APPROVER_ROLES = ("owner", "admin")
+_REQUEST_HOURS = 24
+
+
+async def _two_person_required(org_id) -> bool:
+    org = await mongo_db.organizations.find_one({"_id": org_id}, {"settings": 1}) or {}
+    return bool((org.get("settings") or {}).get("twoPersonKeyChange"))
+
+
+async def _count_approvers(org_id) -> int:
+    return await mongo_db.org_members.count_documents({"orgId": org_id, "status": "active", "roleKey": {"$in": list(_APPROVER_ROLES)}})
+
+
+async def _make_request(ctx, kind: str) -> dict:
+    now = datetime.now()
+    existing = await mongo_db.key_change_requests.find_one(
+        {"orgId": ctx["orgId"], "kind": kind, "status": "pending", "requestedBy": ctx["userId"], "expiresAt": {"$gt": now}})
+    if existing:
+        return {"pending": True, "requestId": str(existing["_id"]), "kind": kind,
+                "message": "Waiting for a second owner or admin to approve."}
+    res = await mongo_db.key_change_requests.insert_one({
+        "orgId": ctx["orgId"], "kind": kind, "status": "pending", "requestedBy": ctx["userId"],
+        "requestedAt": now, "expiresAt": now + timedelta(hours=_REQUEST_HOURS)})
+    await log_audit(ctx["userId"], "org.key_change_requested", "organization", str(ctx["orgId"]),
+                    metadata={"kind": kind, "requestId": str(res.inserted_id)}, severity="warning")
+    return {"pending": True, "requestId": str(res.inserted_id), "kind": kind,
+            "message": "Waiting for a second owner or admin to approve."}
+
+
+async def _do_rotate(ctx, approved_by: str | None = None):
     try:
         out = await keyring.rotate(ctx["orgId"])
     except Exception as e:
         print(f"Key rotation failed: {e}")
         return JSONResponse(status_code=500, content={"error": "The key could not be rotated. Nothing was lost; try again."})
-    await log_audit(ctx["userId"], "org.key_rotated", "organization", str(ctx["orgId"]),
-                    metadata={"newVersion": out["newVersion"], "reLocked": out["reLocked"],
-                              "failed": len(out["failed"]), "oldKeysDestroyed": out["oldKeysDestroyed"]},
-                    severity="warning")
+    meta = {"newVersion": out["newVersion"], "reLocked": out["reLocked"],
+            "failed": len(out["failed"]), "oldKeysDestroyed": out["oldKeysDestroyed"]}
+    if approved_by:
+        meta["approvedBy"] = approved_by
+    await log_audit(ctx["userId"], "org.key_rotated", "organization", str(ctx["orgId"]), metadata=meta, severity="warning")
     return out
+
+
+@app.put("/api/org/keys/approval")
+async def org_key_approval_setting(request: Request, body: dict | None = None):
+    """Owner only. required: true makes rotating the key need a second owner or admin. Turning it off needs a second person too."""
+    ctx, err = await _auth(request)
+    if err:
+        return err
+    if ctx["roleKey"] != "owner":
+        return JSONResponse(status_code=403, content={"error": "Only the workspace owner can change this."})
+    want = bool((body or {}).get("required"))
+    now_on = await _two_person_required(ctx["orgId"])
+    if want == now_on:
+        return {"required": now_on}
+    if want:
+        if await _count_approvers(ctx["orgId"]) < 2:
+            return JSONResponse(status_code=400, content={"error": "Add a second owner or admin first. Otherwise nobody could approve."})
+        await mongo_db.organizations.update_one({"_id": ctx["orgId"]}, {"$set": {"settings.twoPersonKeyChange": True}})
+        await log_audit(ctx["userId"], "org.key_approval_setting", "organization", str(ctx["orgId"]),
+                        metadata={"required": True}, severity="warning")
+        return {"required": True}
+    return JSONResponse(status_code=202, content=await _make_request(ctx, "disable_approval"))
+
+
+@app.post("/api/org/keys/approve")
+async def org_key_approve(request: Request, body: dict | None = None):
+    """A second owner or admin approves a waiting request. It cannot be the person who made the request."""
+    ctx, err = await _auth(request)
+    if err:
+        return err
+    if ctx["roleKey"] not in _APPROVER_ROLES:
+        return JSONResponse(status_code=403, content={"error": "Only an owner or admin can approve."})
+    try:
+        rid = ObjectId(str((body or {}).get("requestId", "")))
+    except Exception:
+        return JSONResponse(status_code=400, content={"error": "requestId is missing or wrong."})
+    now = datetime.now()
+    req = await mongo_db.key_change_requests.find_one({"_id": rid, "orgId": ctx["orgId"]})
+    if not req or req.get("status") != "pending" or req.get("expiresAt") <= now:
+        return JSONResponse(status_code=404, content={"error": "No waiting request found. It may have expired."})
+    if str(req["requestedBy"]) == str(ctx["userId"]):
+        return JSONResponse(status_code=403, content={"error": "A second person must approve. You made this request."})
+    # Claim it once, so two clicks cannot run it twice.
+    claimed = await mongo_db.key_change_requests.update_one(
+        {"_id": rid, "status": "pending"}, {"$set": {"status": "approved", "approvedBy": ctx["userId"], "approvedAt": now}})
+    if claimed.modified_count != 1:
+        return JSONResponse(status_code=409, content={"error": "This request was already handled."})
+    await log_audit(ctx["userId"], "org.key_change_approved", "organization", str(ctx["orgId"]),
+                    metadata={"kind": req["kind"], "requestedBy": str(req["requestedBy"])}, severity="warning")
+    if req["kind"] == "disable_approval":
+        await mongo_db.organizations.update_one({"_id": ctx["orgId"]}, {"$set": {"settings.twoPersonKeyChange": False}})
+        await log_audit(ctx["userId"], "org.key_approval_setting", "organization", str(ctx["orgId"]),
+                        metadata={"required": False}, severity="warning")
+        return {"required": False}
+    return await _do_rotate({"orgId": ctx["orgId"], "userId": req["requestedBy"]}, approved_by=str(ctx["userId"]))
+
+
+@app.get("/api/audit-logs/checkpoint")
+async def audit_checkpoint(request: Request):
+    """The newest entry of this workspace's log. Save it outside the system: it catches a rebuilt log. Needs audit.view."""
+    ctx, err = await _auth(request, "audit.view")
+    if err:
+        return err
+    org = await mongo_db.organizations.find_one({"_id": ctx["orgId"]}, {"settings": 1}) or {}
+    return {"checkpoint": await auditchain.checkpoint(mongo_db, ctx["orgId"]), "at": datetime.now().isoformat(),
+            "emailEnabled": bool((org.get("settings") or {}).get("auditCheckpointEmail"))}
+
+
+@app.put("/api/org/audit-checkpoint-email")
+async def audit_checkpoint_email_setting(request: Request, body: dict | None = None):
+    """Owner only. enabled: true emails every owner a checkpoint of the audit log once a day, when the log has changed."""
+    ctx, err = await _auth(request)
+    if err:
+        return err
+    if ctx["roleKey"] != "owner":
+        return JSONResponse(status_code=403, content={"error": "Only the workspace owner can change this."})
+    on = bool((body or {}).get("enabled"))
+    await mongo_db.organizations.update_one({"_id": ctx["orgId"]}, {"$set": {"settings.auditCheckpointEmail": on}})
+    await log_audit(ctx["userId"], "org.checkpoint_email_setting", "organization", str(ctx["orgId"]), metadata={"enabled": on})
+    return {"enabled": on}
+
+
+def send_checkpoint_email(to_email: str, org_name: str, cp: dict):
+    """Best effort. Never raises."""
+    if not to_email or not os.getenv("RESEND_API_KEY", ""):
+        return False
+    try:
+        import resend
+        resend.api_key = os.getenv("RESEND_API_KEY", "")
+        txt = (f"Audit log checkpoint for {org_name}\n\nEntry number: {cp['seq']}\nFingerprint: {cp['hash']}\n\n"
+               "Keep this email. In Audit logs, press Verify log and paste these two values to prove nothing before this entry was changed or removed.")
+        resend.Emails.send({"from": "The Gods Tool <noreply@thegodstool.com>", "to": [to_email],
+                            "subject": f"Audit log checkpoint for {org_name}", "text": txt})
+        return True
+    except Exception as e:
+        print(f"Checkpoint email error: {e}")
+        return False
+
+
+async def _checkpoint_sweep():
+    """Once a day (one worker wins the lock). For workspaces that turned it on and whose log changed."""
+    if mongo_db is None or not os.getenv("RESEND_API_KEY", ""):
+        return
+    if not await _try_acquire_pipeline_lock("audit_checkpoint_sweep", ttl_seconds=82800):
+        return
+    async for org in mongo_db.organizations.find({"settings.auditCheckpointEmail": True}, {"name": 1, "settings": 1}):
+        try:
+            cp = await auditchain.checkpoint(mongo_db, org["_id"])
+            last = (org.get("settings") or {}).get("lastCheckpointSent") or {}
+            if not cp or (last.get("seq") == cp["seq"] and last.get("hash") == cp["hash"]):
+                continue
+            sent = False
+            async for m in mongo_db.org_members.find({"orgId": org["_id"], "status": "active", "roleKey": "owner"}):
+                u = await mongo_db.users.find_one({"_id": ObjectId(str(m["userId"]))}, {"email": 1})
+                if u and u.get("email"):
+                    sent = send_checkpoint_email(u["email"], org.get("name", "your workspace"), cp) or sent
+            if sent:
+                await mongo_db.organizations.update_one({"_id": org["_id"]}, {"$set": {"settings.lastCheckpointSent": cp}})
+        except Exception as e:
+            print(f"Checkpoint sweep error for {org.get('_id')}: {e}")
 
 
 @app.get("/api/audit-logs/export")
