@@ -154,3 +154,12 @@ async def verify(db, org, limit: int = 200000, anchor_seq: int | None = None, an
         "checkpoint": {"seq": prev_seq, "hash": prev_hash} if prev_seq else None,
         "checkpointMatched": anchor_ok if anchor_seq is not None else None,
     }
+
+
+async def checkpoint(db, org) -> dict | None:
+    """The newest chained entry of this workspace, read from the log itself (not from the shortcut pointer).
+    Keep a copy somewhere the system cannot change: it is what catches a rebuilt chain."""
+    cur = db.audit_logs.find({"orgId": org, "seq": {"$exists": True}}, {"seq": 1, "hash": 1}).sort("seq", -1).limit(1)
+    async for d in cur:
+        return {"seq": d["seq"], "hash": d["hash"]}
+    return None

@@ -101,8 +101,17 @@ async def encrypt_for_org(org_id, data: dict) -> str:
     return f"{PREFIX}{ver}." + f.encrypt(json.dumps(data).encode()).decode()
 
 
-async def decrypt_for_org(org_id, token: str) -> dict:
+_UNSET = object()
+
+
+async def decrypt_for_org(org_id, token: str, *, expected_org=_UNSET) -> dict:
+    """Opens a saved login. org_id is the workspace on the record that holds the token.
+    expected_org is the workspace of whoever is asking. When given, the two must match, so a bug that hands
+    one workspace another workspace's record cannot open it. Pass expected_org=None for a legacy user-scoped
+    record; leave it out only for background jobs that act for the system."""
     import json
+    if expected_org is not _UNSET and str(expected_org) != str(org_id):
+        raise PermissionError("This saved login belongs to another workspace")
     if not is_new_token(token):
         return json.loads(_need_master().decrypt(token.encode()).decode())     # old token
     if org_id is None:
